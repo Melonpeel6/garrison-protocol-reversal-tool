@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "id": "preset_money_doll",
+      "name": "见钱眼开玩偶",
+      "kind": "consumable",
+      "enabled": true,
+      "buy": true,
+      "shop": "item_templates/money_doll_shop.png",
+      "icon": "item_templates/money_doll_icon.png"
+    },
+    {
+      "id": "preset_yan_dagger",
+      "name": "炎国短刀",
+      "kind": "equipment",
+      "enabled": true,
+      "buy": false,
+      "shop": null,
+      "icon": "item_templates/yan_dagger_icon.png"
+    }
+  ]
+}

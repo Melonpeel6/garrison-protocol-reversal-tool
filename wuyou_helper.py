@@ -6,6 +6,7 @@ import json
 import sys
 import threading
 import time
+import math
 from pathlib import Path
 from app_paths import data_dir, resource_path, APP_NAME, APP_VERSION, init_frozen_runtime
 init_frozen_runtime()
@@ -16,6 +17,9 @@ from helper_ui import HelperUI
 from money_reader import MoneyReader, DEFAULT_MONEY_REGION
 from free_marker import find_free, FREE_REGION, FREE_THRESHOLD, FREE_CHECK_FRAMES
 from purchase_policy import PurchasePolicy
+from item_targets import ItemLibrary
+from item_automation import InventorySettings, ItemAutomation
+from inventory_vision import IconDetection, partial_icon
 
 try:
     import cv2
@@ -110,6 +114,12 @@ def load_settings():
                 0 <= region[0] < region[2] <= SIZE[0] and 0 <= region[1] < region[3] <= SIZE[1]):
             region = DEFAULT_MONEY_REGION
         settings['money_region'] = tuple(region)
+        lower, upper = settings.get('funds_low', 20), settings.get('funds_resume', 40)
+        try:
+            PurchasePolicy.validate_limits(lower, upper)
+        except ValueError:
+            lower, upper = 20, 40
+        settings['funds_low'], settings['funds_resume'] = lower, upper
         return settings
     except (OSError, ValueError, TypeError, AttributeError):
         return {'sell_point': DEFAULT_SELL_POINT, 'input_method': 'sendinput', 'auto_sell': True,
@@ -270,6 +280,7 @@ class Helper:
         self.previous = {}
         self.templates = {}
         self.target_library = TargetLibrary(BASE, preset_path=None if preview else resource_path('resources/preset_templates'))
+        self.item_library = ItemLibrary(BASE, preset_path=None if preview else resource_path('resources/preset_templates'))
         self.active_targets = []
         self.new_target_name = tk.StringVar()
         self.stats = {'cycles': 0, 'refreshes': 0, 'coins': 0}
@@ -287,6 +298,14 @@ class Helper:
         self.threshold = tk.StringVar(value='0.93')
         self.limit = tk.StringVar(value='200')
         settings = load_settings()
+        self.funds_low = tk.StringVar(value=str(settings.get('funds_low', 20)))
+        self.funds_resume = tk.StringVar(value=str(settings.get('funds_resume', 40)))
+        self.purchase_policy.set_thresholds(int(self.funds_low.get()), int(self.funds_resume.get()))
+        self.inventory_settings = InventorySettings.load(settings.get('inventory', {}))
+        self.items_auto = tk.BooleanVar(value=self.inventory_settings.enabled)
+        self.item_destroy_mode = tk.StringVar(value='选中后按 X' if self.inventory_settings.destroy_mode == 'key' else '拖到右下角')
+        self.item_automation = ItemAutomation(self, self.item_library, self.inventory_settings, capture, find, patch_change)
+        self._coin_observed = {}
         self.money_region = settings['money_region']
         self.input_method = settings.get('input_method', 'sendinput')
         self.input_choice = tk.StringVar(value=('窗口消息（兼容）' if self.input_method == 'message'
@@ -338,11 +357,77 @@ class Helper:
                     'auto_collect': self.auto_collect.get(), 'continuous': self.continuous.get(),
                     'money_region': self.money_region, 'sell_point_confirmed': self.sell_point_confirmed,
                     'coin_target_confirmed': self.coin_target_confirmed}
+        if hasattr(self, 'inventory_settings'):
+            settings['inventory'] = self.inventory_settings.dump()
+        policy = self.get_purchase_policy()
+        settings['funds_low'], settings['funds_resume'] = policy.low_balance, policy.resume_balance
         path = BASE / 'helper_settings.json'
         temporary = path.with_suffix('.tmp')
         temporary.write_text(json.dumps(settings, indent=2), encoding='utf-8')
         temporary.replace(path)
         self.target_library.save()
+
+    def sync_item_settings(self, save=True):
+        self.inventory_settings.enabled = self.items_auto.get()
+        self.inventory_settings.destroy_mode = 'key' if self.item_destroy_mode.get().startswith('选中') else 'drag'
+        if save:
+            self.save_settings()
+
+    def sync_funds_settings(self, save=False):
+        if not hasattr(self, 'funds_low'):
+            return True
+        try:
+            self.get_purchase_policy().set_thresholds(int(self.funds_low.get()), int(self.funds_resume.get()))
+        except (ValueError, TypeError) as error:
+            self.status.set(str(error))
+            return False
+        if save:
+            self.save_settings()
+        return True
+
+    def apply_funds_settings(self):
+        if self.can_configure() and self.sync_funds_settings(save=True):
+            policy = self.get_purchase_policy()
+            self.say(f'资金保护已保存：低于{policy.low_balance}仅买乌有，达到{policy.resume_balance}恢复其他购买。')
+
+    def prepare_items(self, handle):
+        controller = getattr(self, 'item_automation', None)
+        return (0, 0) if controller is None else controller.process_inventory(handle)
+
+    def start_item_task(self):
+        if not self.can_configure():
+            return
+        from dataclasses import replace
+        self.sync_item_settings(save=False)
+        self.input_method = 'message' if self.input_choice.get().startswith('窗口消息') else 'sendinput'
+        controller = ItemAutomation(self, self.item_library, replace(self.inventory_settings, enabled=True), capture, find, patch_change)
+        try:
+            controller.validate()
+        except ValueError as error:
+            self.status.set(str(error))
+            return
+        self.busy = True
+        self.running.set()
+        self.status.set('2秒后仅处理已登记道具，请切回游戏；F9随时停止。')
+        threading.Thread(target=self.run_item_task, args=(controller,), daemon=True).start()
+
+    def run_item_task(self, controller):
+        try:
+            if not self.wait(2):
+                return
+            handle = game_window()
+            self.active_handle = handle
+            result = controller.process_inventory(handle)
+            if result is not None:
+                self.say(f'道具处理完成：使用{result[0]}件，销毁{result[1]}件。')
+        except Exception as error:
+            logger.exception('道具处理停止')
+            self.say(str(error))
+        finally:
+            self.running.clear()
+            self.active_handle = None
+            self.busy = False
+            self.current_phase = 'idle'
 
     def can_configure(self):
         if self.preview:
@@ -402,6 +487,8 @@ class Helper:
 
     def find_operator(self, image, threshold):
         if not self.active_targets:
+            if hasattr(self, 'item_automation') and self.inventory_settings.enabled:
+                return None, -1., None
             raise RuntimeError('未选择目标干员，已停止。')
         policy = self.get_purchase_policy()
         matches = []
@@ -469,7 +556,10 @@ class Helper:
         titles = {'sell': '点击固定卖出位置', 'coin_target': '点击金币要拖入的干员身体中心',
                   'coin': '框选地面金币本体', 'wuyou': '框选乌有姓名', 'free': '框选FREE文字',
                   'operator': '框选干员姓名：' + (target['name'] if target else ''),
-                  'money': '框选右下角金币余额数字，不包含图标'}
+                  'money': '框选右下角金币余额数字，不包含图标',
+                  'item_shop': '框选商店道具名称', 'item_icon': '框选道具栏内图标',
+                  'inventory_region': '框选整排道具栏区域', 'discard': '点击右下角销毁位置',
+                  'inventory_slots': '逐个点击道具栏格中心，按 Enter 保存'}
         top.title('在静态截图上' + titles[name] + '；Esc取消')
         scale = min(1.0, (top.winfo_screenwidth() - 80) / SIZE[0], (top.winfo_screenheight() - 140) / SIZE[1])
         width, height = int(SIZE[0] * scale), int(SIZE[1] * scale)
@@ -480,12 +570,33 @@ class Helper:
         canvas.image = preview
         start = []
         rectangle = []
+        slot_points = []
 
         def cancel(event=None):
             top.destroy()
             self.root.deiconify()
 
         def press(event):
+            if name in ('discard', 'inventory_slots'):
+                point = (round(event.x/scale), round(event.y/scale))
+                if name == 'discard':
+                    if not (1250 <= point[0] < SIZE[0] and 700 <= point[1] < SIZE[1]):
+                        messagebox.showerror('重新选择', '请点击右下角的销毁区位置。', parent=top)
+                        return
+                    self.inventory_settings.discard_point = point
+                    self.save_settings()
+                    cancel()
+                    self.ui.items.refresh()
+                    return
+                x1, y1, x2, y2 = self.inventory_settings.region
+                if not (x1 <= point[0] < x2 and y1 <= point[1] < y2):
+                    messagebox.showerror('重新选择', '请点击已框选道具栏区域内的格子中心。', parent=top)
+                    return
+                if len(slot_points) < 24 and not any(abs(point[0]-p[0])+abs(point[1]-p[1]) < 15 for p in slot_points):
+                    slot_points.append(point)
+                    canvas.create_oval(event.x-6, event.y-6, event.x+6, event.y+6, outline='#E7B45A', width=2)
+                    canvas.create_text(event.x, event.y-14, text=str(len(slot_points)), fill='#E7B45A')
+                return
             if name in ('sell', 'coin_target'):
                 point = (round(event.x / scale), round(event.y / scale))
                 if not (0 <= point[0] < SIZE[0] and 150 <= point[1] < 730):
@@ -523,7 +634,16 @@ class Helper:
             x1, x2 = sorted((round(start[0] / scale), round(event.x / scale)))
             y1, y2 = sorted((round(start[1] / scale), round(event.y / scale)))
             region = (max(0, x1), max(0, y1), min(SIZE[0], x2), min(SIZE[1], y2))
-            max_width, max_height = (300, 80) if name in ('operator', 'money') else (150, 70)
+            if name == 'inventory_region':
+                if x2-x1 < 40 or y2-y1 < 25:
+                    return
+                self.inventory_settings.region = region
+                self.inventory_settings.slots = [p for p in self.inventory_settings.slots if x1 <= p[0] < x2 and y1 <= p[1] < y2]
+                self.save_settings()
+                cancel()
+                self.ui.items.refresh()
+                return
+            max_width, max_height = (300, 80) if name in ('operator', 'money', 'item_shop') else (150, 150) if name == 'item_icon' else (150, 70)
             if x2 - x1 < 15 or y2 - y1 < 12 or x2 - x1 > max_width or y2 - y1 > max_height:
                 messagebox.showerror('重新框选', f'请紧贴文字框选，宽15～{max_width}、高12～{max_height}像素。', parent=top)
                 return
@@ -533,7 +653,7 @@ class Helper:
                 cancel()
                 self.say('金币余额区域已保存。可在运行面板单独读取一次验证。')
                 return
-            if name == 'operator' and not (SHOP_REGION[0] <= x1 < x2 <= SHOP_REGION[2] and
+            if name in ('operator', 'item_shop') and not (SHOP_REGION[0] <= x1 < x2 <= SHOP_REGION[2] and
                                            SHOP_REGION[1] <= y1 < y2 <= SHOP_REGION[3]):
                 messagebox.showerror('区域不符', '请框选商店卡片底部的干员姓名，不包含头像、职业图标。', parent=top)
                 return
@@ -548,6 +668,20 @@ class Helper:
             template = gray(shot.crop(region))
             if float(template.std()) < 12:
                 messagebox.showerror('重新框选', '框选区域缺少文字细节。', parent=top)
+                return
+            if name in ('item_shop', 'item_icon'):
+                ix1, iy1, ix2, iy2 = self.inventory_settings.region
+                if name == 'item_icon' and not (ix1 <= x1 < x2 <= ix2 and iy1 <= y1 < y2 <= iy2):
+                    messagebox.showerror('区域不符', '请框选道具栏内的图标，必要时先调整道具栏区域。', parent=top)
+                    return
+                try:
+                    self.item_library.replace(target['key'], 'shop' if name == 'item_shop' else 'icon', template)
+                except (OSError, ValueError) as error:
+                    messagebox.showerror('保存失败', str(error), parent=top)
+                    return
+                cancel()
+                self.ui.items.refresh(target['key'])
+                self.say('已保存道具'+('商店名称' if name == 'item_shop' else '栏位图标')+'模板。')
                 return
             if name == 'operator':
                 try:
@@ -571,6 +705,15 @@ class Helper:
         canvas.bind('<ButtonPress-1>', press)
         canvas.bind('<B1-Motion>', move)
         canvas.bind('<ButtonRelease-1>', release)
+        def finish_slots(_event=None):
+            if not slot_points:
+                return
+            self.inventory_settings.slots = slot_points.copy()
+            self.save_settings()
+            cancel()
+            self.ui.items.refresh()
+        if name == 'inventory_slots':
+            top.bind('<Return>', finish_slots)
         top.bind('<Escape>', cancel)
         top.protocol('WM_DELETE_WINDOW', cancel)
         top.lift()
@@ -589,7 +732,9 @@ class Helper:
             self.status.set('请先在设置页框选 FREE 标记。')
             return
         targets = self.target_library.enabled()
-        if not targets:
+        if not self.sync_funds_settings():
+            return
+        if not targets and not (getattr(self, 'items_auto', None) and self.items_auto.get() and any(t.can_buy for t in self.item_library.targets)):
             self.status.set('请在“目标干员”页添加姓名模板，并勾选至少一个目标。')
             return
         missing = [t.name for t in targets if t.template is None]
@@ -621,6 +766,13 @@ class Helper:
             self.status.set('缺少金币模板，请先点⑤框选地面金币。')
             return
         self.save_settings()
+        if hasattr(self, 'item_automation'):
+            self.sync_item_settings(save=False)
+            try:
+                self.item_automation.validate()
+            except ValueError as error:
+                self.status.set(str(error))
+                return
         self.busy = True
         self.running.set()
         self.status.set('2秒后开始，请切回游戏；F9随时停止。')
@@ -908,11 +1060,14 @@ class Helper:
                 self.read_balance(before)
                 if first is None:
                     first = before
-                score, point = find_coin(before, template)
+                hit = self.coin_detection(before, template)
+                score, point = hit.score, hit.center
                 if point is not None and score >= COIN_THRESHOLD:
                     break
             logger.info('金币识别：score=%.4f point=%s target=%s', score, point, self.coin_target)
             if point is None or score < COIN_THRESHOLD:
+                if any(time.monotonic()-stamp < 30 for _, stamp in getattr(self, '_coin_observed', {}).values()):
+                    raise RuntimeError('刚才记录的金币可能被完全遮挡，已暂停，未盲拖。请调整干员站位。')
                 if count:
                     self.save_coin_diagnostics(first, before)
                 return count
@@ -924,7 +1079,8 @@ class Helper:
                 if not self.wait(.12):
                     return None
                 confirm = capture(handle)
-                again, stable_point = find_coin(confirm, template, local)
+                stable_hit = self.coin_detection(confirm, template, local)
+                again, stable_point = stable_hit.score, stable_hit.center
                 logger.info('金币多帧复核：frame=%s score=%.4f point=%s', frame+1, again, stable_point)
                 if again >= COIN_THRESHOLD and stable_point is not None and max(
                         abs(point[0]-stable_point[0]), abs(point[1]-stable_point[1])) <= 12:
@@ -932,7 +1088,12 @@ class Helper:
             else:
                 self.save_coin_diagnostics(before, confirm, failed=True)
                 raise RuntimeError('金币位置仍在变化或持续闪烁，5帧内未能复核同一位置，未拖拽，已暂停。')
-            if not self.drag(handle, stable_point, self.coin_target):
+            amount_before = None
+            if stable_hit.partial:
+                amount_before = self.read_balance(confirm, force=True)
+                if amount_before is None or not self.get_purchase_policy().valid:
+                    raise RuntimeError('遮挡金币需读取可信余额验证收取，请先校准余额区域。')
+            if not self.drag(handle, stable_hit.grab, self.coin_target):
                 return None
             if not self.wait(0.6):
                 return None
@@ -943,7 +1104,7 @@ class Helper:
                 if frame and not self.wait(.14):
                     return None
                 after = capture(handle)
-                remaining, _ = find_coin(after, template, region)
+                remaining = self.coin_detection(after, template, region).score
                 if remaining >= .8:
                     present += 1
                     absent = 0
@@ -953,13 +1114,36 @@ class Helper:
                             frame+1, remaining, absent, present)
                 if absent >= COIN_ABSENT_FRAMES or present >= 2:
                     break
-            self.read_balance(after, force=True)
+            amount_after = self.read_balance(after, force=True)
             if absent < COIN_ABSENT_FRAMES:
                 self.save_coin_diagnostics(before, after, failed=True)
                 raise RuntimeError('拖拽后多帧检查未确认金币消失，已暂停，未重复拖拽。请检查金币拖入的目标干员位置。')
+            if stable_hit.partial and (amount_after is None or not self.get_purchase_policy().valid or amount_after <= amount_before):
+                self.save_coin_diagnostics(before, after, failed=True)
+                raise RuntimeError('遮挡金币拖拽后未确认余额增加，已暂停，未重复操作。')
+            self._coin_observed = {k: value for k, value in getattr(self, '_coin_observed', {}).items()
+                                   if math.dist(value[0], stable_point) >= 30}
             count += 1
             self.say(f'已确认{count}处金币图标消失，继续查找地面金币。')
         return None
+
+    def coin_detection(self, image, template, region=None):
+        settings = getattr(self, 'inventory_settings', None)
+        region = region or (settings.region if settings else COIN_REGION)
+        score, point = find_coin(image, template, region)
+        if not hasattr(self, '_coin_observed'):
+            self._coin_observed = {}
+        now = time.monotonic()
+        gx1, gy1, gx2, gy2 = settings.region if settings else COIN_REGION
+        self._coin_observed = {k: value for k, value in self._coin_observed.items()
+                               if now-value[1] < 30 and gx1 <= value[0][0] < gx2 and gy1 <= value[0][1] < gy2}
+        if point is not None and score >= COIN_THRESHOLD:
+            self._coin_observed[(round(point[0]/16), round(point[1]/16))] = point, now
+            return IconDetection(score, point, point)
+        slots = list(settings.slots) if settings else []
+        slots += [p for p, stamp in self._coin_observed.values() if now-stamp < 30]
+        hit = partial_icon(image, template, region, slots)
+        return hit or IconDetection(score, point, point)
 
     def save_coin_diagnostics(self, before, after, failed=False):
         folder = BASE / 'diagnostics'
@@ -1134,6 +1318,8 @@ class Helper:
             handle = game_window()
             self.active_handle = handle
             while self.running.is_set():
+                if self.prepare_items(handle) is None:
+                    return
                 self.current_phase = 'search'
                 image = capture(handle)
                 self.read_balance(image)
@@ -1167,6 +1353,8 @@ class Helper:
                     self.current_phase = 'sell'
                     if not self.sell_after_purchase(handle, confirm, point2, delay, operator_name=target.name):
                         return
+                    if self.prepare_items(handle) is None:
+                        return
                     if not self.collect_enabled:
                         return
                     self.current_phase = 'collect'
@@ -1184,6 +1372,18 @@ class Helper:
                     if not self.wait(0.5):
                         return
                     continue
+                controller = getattr(self, 'item_automation', None)
+                candidate = controller.find_purchase(image, threshold) if controller else None
+                if candidate:
+                    item_result = controller.buy_and_use(handle, candidate, delay, threshold)
+                    if not item_result:
+                        return
+                    if item_result == 'skipped':
+                        continue
+                    if not self.loop_enabled:
+                        self.say('消耗品已购买并确认使用，自动暂停。')
+                        return
+                    continue
                 if refreshes >= limit:
                     self.say(f'达到本轮上限：已刷新{refreshes}次，自动停止。')
                     return
@@ -1193,7 +1393,7 @@ class Helper:
                 if checked is not image:
                     # Recovered FREE must not hide a target that appeared during the wait.
                     _, new_score, _ = self.find_operator(checked, threshold)
-                    if new_score >= threshold:
+                    if new_score >= threshold or (controller and controller.find_purchase(checked, threshold)):
                         continue
                 image = checked
                 if not self.refresh(handle):

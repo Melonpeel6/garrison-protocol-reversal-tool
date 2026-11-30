@@ -107,6 +107,8 @@ def main():
     shutil.copy2(BASE/'README.md', staging/'使用说明.md')
     shutil.copy2(BASE/'LICENSE', staging/'LICENSE')
     shutil.copytree(BASE/'docs', staging/'docs')
+    if (BASE/'docs/usage.md').exists():
+        shutil.copy2(BASE/'docs/usage.md', staging/'使用流程.md')
     presets = BASE/'resources/preset_templates'
     templates = None
     if presets.exists():

@@ -76,6 +76,33 @@ class PurchasePolicyTests(unittest.TestCase):
         for target in [OperatorTarget('legacy_wuyou', '旧版自定义标签', ''), OperatorTarget('new', '烏有', '')]:
             self.assertTrue(self.policy.allows(target))
 
+    def test_custom_limits_use_the_same_hysteresis(self):
+        self.policy.set_thresholds(30, 60)
+        for amount, allowed in [(29, False), (40, False), (59, False), (60, True), (35, True)]:
+            self.policy.observe(amount, .99)
+            self.assertEqual(self.policy.allows(self.other), allowed)
+
+    def test_limits_cannot_exceed_ninety_nine_or_overlap(self):
+        for lower, upper in [(20, 100), (40, 40), (50, 40), (-1, 40), (True, 40)]:
+            with self.subTest(lower=lower, upper=upper), self.assertRaises(ValueError):
+                self.policy.set_thresholds(lower, upper)
+        self.policy.set_thresholds(98, 99)
+        self.policy.observe(97, .99)
+        self.assertFalse(self.policy.allows(self.other))
+        self.policy.observe(99, .99)
+        self.assertTrue(self.policy.allows(self.other))
+
+    def test_applying_new_limits_rechecks_a_confirmed_balance(self):
+        self.policy.observe(25, .99)
+        self.assertTrue(self.policy.allows(self.other))
+        self.policy.set_thresholds(30, 60)
+        self.assertFalse(self.policy.allows(self.other))
+
+    def test_invalid_limits_leave_previous_values_unchanged(self):
+        with self.assertRaises(ValueError):
+            self.policy.set_thresholds(60, 30)
+        self.assertEqual((self.policy.low_balance, self.policy.resume_balance), (20, 40))
+
 
 class PurchaseFlowTests(unittest.TestCase):
     def setUp(self):

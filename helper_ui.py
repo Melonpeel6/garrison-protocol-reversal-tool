@@ -39,12 +39,14 @@ class HelperUI:
         self.notebook.pack(fill='both', expand=True, padx=28, pady=(0, 18))
         self.dashboard = tk.Frame(self.notebook, bg=BG)
         self.targets_page = tk.Frame(self.notebook, bg=BG)
+        self.items_page = tk.Frame(self.notebook, bg=BG)
         self.settings_page = tk.Frame(self.notebook, bg=BG)
         self.notebook.add(self.dashboard, text='运行面板')
         self.notebook.add(self.targets_page, text='目标干员')
+        self.notebook.add(self.items_page, text='道具管理')
         self.notebook.add(self.settings_page, text='点位与设置')
         self.navigation = []
-        for title, page in [('运行面板', self.dashboard), ('目标干员', self.targets_page), ('点位与设置', self.settings_page)]:
+        for title, page in [('运行面板', self.dashboard), ('目标干员', self.targets_page), ('道具管理', self.items_page), ('点位与设置', self.settings_page)]:
             slot = tk.Frame(self.tabbar, bg=BG)
             slot.pack(side='left', padx=(0, 28))
             button = tk.Button(slot, text=title, command=lambda p=page: self.notebook.select(p),
@@ -58,6 +60,8 @@ class HelperUI:
         self.notebook.bind('<<NotebookTabChanged>>', self._paint_navigation)
         self._dashboard()
         self._targets()
+        from items_ui import ItemsPage
+        self.items = ItemsPage(self, self.items_page)
         self._settings()
         self.refresh_targets()
         self._paint_navigation()
@@ -264,8 +268,17 @@ class HelperUI:
         self.table.bind('<<TreeviewSelect>>', self._preview_target)
 
     def _settings(self):
-        self.label(self.settings_page, '点位与运行设置', 20, bold=True).pack(anchor='w', pady=(7, 16))
-        columns = tk.Frame(self.settings_page, bg=BG)
+        canvas = tk.Canvas(self.settings_page, bg=BG, highlightthickness=0)
+        scroll = ttk.Scrollbar(self.settings_page, orient='vertical', command=canvas.yview, style='App.Vertical.TScrollbar')
+        scroll.pack(side='right', fill='y')
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(fill='both', expand=True)
+        page = tk.Frame(canvas, bg=BG)
+        window = canvas.create_window((0, 0), window=page, anchor='nw')
+        page.bind('<Configure>', lambda _: canvas.configure(scrollregion=canvas.bbox('all')))
+        canvas.bind('<Configure>', lambda event: canvas.itemconfigure(window, width=event.width))
+        self.label(page, '点位与运行设置', 20, bold=True).pack(anchor='w', pady=(7, 16))
+        columns = tk.Frame(page, bg=BG)
         columns.pack(fill='both', expand=True)
         columns.columnconfigure(0, weight=1, uniform='settings')
         columns.columnconfigure(1, weight=1, uniform='settings')
@@ -306,6 +319,16 @@ class HelperUI:
                              relief='flat', font=(FONT, 11), width=10)
             field.grid(row=1, column=col, sticky='ew', padx=(0, 10), ipady=8)
             self.edit_controls.append(field)
+        for col, (label, variable) in enumerate([('资金触发下限', self.h.funds_low), ('恢复购买上限', self.h.funds_resume)]):
+            self.label(entries, label+' / 0～99', 9, MUTED).grid(row=2, column=col, sticky='w', pady=(12, 7))
+            field = tk.Spinbox(entries, from_=0, to=99, textvariable=variable, width=8,
+                               bg=DEEP, fg=TEXT, insertbackground=GOLD, buttonbackground=LINE,
+                               disabledbackground=DEEP, disabledforeground=MUTED, relief='flat', font=(FONT, 11))
+            field.grid(row=3, column=col, sticky='ew', padx=(0, 10), ipady=6)
+            self.edit_controls.append(field)
+        apply = self.button(entries, '应用资金设置', self.h.apply_funds_settings, edit=True)
+        apply.configure(font=(FONT, 9), padx=8, pady=7)
+        apply.grid(row=3, column=2, sticky='ew')
         self.label(right, '输入方式', 9, MUTED).pack(anchor='w', padx=18, pady=(0, 6))
         combo = ttk.Combobox(right, textvariable=self.h.input_choice, state='readonly', style='App.TCombobox',
                              values=['前台输入（推荐）', '窗口消息（兼容）'], font=(FONT, 10))
@@ -314,7 +337,7 @@ class HelperUI:
         self.input_combo = combo
         self.label(right, '刷新上限在本次运行内累计，完成一轮不会清零。', 9, MUTED,
                    wraplength=420, justify='left').pack(anchor='w', padx=18, pady=(0, 16))
-        tools = tk.Frame(self.settings_page, bg=BG)
+        tools = tk.Frame(page, bg=BG)
         tools.pack(fill='x', pady=(16, 0))
         self.button(tools, '仅测试一次 D 刷新', self.h.test_refresh, edit=True).pack(side='left', padx=(0, 12))
         self.button(tools, '仅收金币', self.h.start_coin_task, edit=True).pack(side='left', padx=(0, 12))
@@ -380,12 +403,15 @@ class HelperUI:
             for control in self.edit_controls:
                 control.configure(state='disabled' if busy or preview else 'normal')
             self.input_combo.configure(state='disabled' if busy or preview else 'readonly')
+            for combo in self.items.combos:
+                combo.configure(state='disabled' if busy or preview else 'readonly')
         phase = self.h.current_phase
         labels = {'idle': '准备开始新的循环', 'starting': '准备启动，请切回游戏', 'refresh': '正在刷新商店',
                   'search': '正在检索目标干员', 'buy': '正在双击买入', 'sell': '正在选中并卖出',
-                  'collect': '正在拖拽收取金币', 'waiting': '本轮完成，准备下一轮'}
+                  'collect': '正在拖拽收取金币', 'waiting': '本轮完成，准备下一轮',
+                  'item_buy': '正在购买消耗品', 'item_use': '正在使用消耗品', 'item_destroy': '正在清理装备道具'}
         title = labels.get(phase, '正在运行')
-        if running and self.h.current_target_name and phase in ('buy', 'sell'):
+        if running and self.h.current_target_name and phase in ('buy', 'sell', 'item_buy', 'item_use', 'item_destroy'):
             title += '：' + self.h.current_target_name
         self.phase_title.configure(text=title)
         for key, (cell, number, title_label) in self.steps.items():

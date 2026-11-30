@@ -19,4 +19,6 @@ coin.png
 *.exe
 *.zip
 *.tmp
+item_targets.json
+item_templates/
 !resources/preset_templates/**
