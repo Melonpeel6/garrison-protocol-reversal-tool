@@ -11,6 +11,8 @@ references/
 *.log
 selftest.json
 helper_settings.json
+speed_calibration*.json
+speed_calibration*.txt
 operator_targets.json
 operator_templates/
 wuyou.png

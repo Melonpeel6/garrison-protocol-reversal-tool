@@ -4,6 +4,7 @@ import threading
 
 import cv2
 import numpy as np
+from performance_stats import PERFORMANCE
 
 DEFAULT_MONEY_REGION = (1540, 733, 1607, 775)
 
@@ -30,9 +31,10 @@ class MoneyReader:
             })
         return self.engine
 
+    @PERFORMANCE.measure('balance_ocr')
     def read(self, image, region=DEFAULT_MONEY_REGION):
         x1, y1, x2, y2 = region
-        crop = np.asarray(image.convert('RGB'))[y1:y2, x1:x2]
+        crop = np.asarray(image.crop(region).convert('RGB'))
         if crop.size == 0:
             return None, 0.0
         hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)

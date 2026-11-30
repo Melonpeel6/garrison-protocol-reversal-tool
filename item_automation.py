@@ -64,6 +64,9 @@ class ItemAutomation:
             if target.kind == 'equipment' and self.settings.destroy_mode == 'drag' and self.settings.discard_point is None:
                 raise ValueError('请先设置右下角销毁位置，或改为选中后按 X。')
 
+    def wait_action(self, seconds):
+        return getattr(self.h, 'wait_action', self.h.wait)(seconds)
+
     def _slots(self, key):
         now = time.monotonic()
         remembered = [p for k, (p, stamp) in self.observed.items() if k[0] == key and now-stamp < 30]
@@ -107,7 +110,7 @@ class ItemAutomation:
         for operation in range(20):
             candidate = None
             for frame in range(5):
-                if not self.h.running.is_set() or (frame and not self.h.wait(.12)):
+                if not self.h.running.is_set() or (frame and not self.wait_action(.12)):
                     return None
                 before = self.capture(handle)
                 candidate = self.find_inventory(before)
@@ -125,7 +128,7 @@ class ItemAutomation:
             local = (max(x1, round(cx-tw/2-12)), max(y1, round(cy-th/2-12)),
                      min(x2, round(cx+tw/2+12)), min(y2, round(cy+th/2+12)))
             for _ in range(5):
-                if not self.h.wait(.12):
+                if not self.wait_action(.12):
                     return None
                 confirm = self.capture(handle)
                 stable = self.detect(confirm, target, local)
@@ -140,16 +143,16 @@ class ItemAutomation:
             else:
                 self.h.current_phase = 'item_destroy'
                 if self.settings.destroy_mode == 'key' and not stable.partial:
-                    success = self.h.click(handle, stable.grab) and self.h.wait(.20) and self.h.press_key(handle, 0x58, '道具销毁 X')
+                    success = self.h.click(handle, stable.grab) and self.wait_action(.20) and self.h.press_key(handle, 0x58, '道具销毁 X')
                 else:
                     if self.settings.discard_point is None:
                         raise RuntimeError('装备被遮挡，已禁止按 X，以免误卖干员。请设置拖拽销毁点或调整站位。')
                     success = self.h.drag(handle, stable.grab, self.settings.discard_point)
-            if not success or not self.h.wait(.60):
+            if not success or not self.wait_action(.60):
                 return None
             absent = present = 0
             for frame in range(8):
-                if frame and not self.h.wait(.14):
+                if frame and not self.wait_action(.14):
                     return None
                 after = self.capture(handle)
                 remaining = self.detect(after, target, local)
@@ -190,7 +193,7 @@ class ItemAutomation:
         target, score, point = candidate
         if not target.can_buy:
             raise RuntimeError('装备清理规则不能用于商店购买。')
-        if not self.h.wait(.18):
+        if not self.wait_action(.18):
             return False
         before = self.capture(handle)
         th, tw = target.shop_template.shape
@@ -205,7 +208,7 @@ class ItemAutomation:
             return 'skipped'
         self.h.current_phase = 'item_buy'
         self.h.current_target_name = target.name
-        if not self.h.click(handle, (confirmed[0], confirmed[1]-105), count=2) or not self.h.wait(max(.85, delay)):
+        if not self.h.click(handle, (confirmed[0], confirmed[1]-105), count=2) or not self.wait_action(max(.85, delay)):
             return False
         bought = self.capture(handle)
         region = (round(confirmed[0]-65), round(confirmed[1]-150), round(confirmed[0]+65), round(confirmed[1]+25))

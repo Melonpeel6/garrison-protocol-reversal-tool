@@ -329,6 +329,38 @@ class HelperUI:
         apply = self.button(entries, '应用资金设置', self.h.apply_funds_settings, edit=True)
         apply.configure(font=(FONT, 9), padx=8, pady=7)
         apply.grid(row=3, column=2, sticky='ew')
+        ocr = tk.Checkbutton(entries, text='启用余额OCR与资金保护（关闭可减少识别耗时）',
+            variable=self.h.balance_ocr_enabled, command=self.h.apply_balance_ocr, bg=PANEL, fg=TEXT,
+            activebackground=PANEL, activeforeground=TEXT, selectcolor=DEEP, font=(FONT, 9), highlightthickness=0)
+        ocr.grid(row=12, column=0, columnspan=3, sticky='w', pady=(10, 4))
+        self.edit_controls.append(ocr)
+        for col, (label, variable, upper) in enumerate([
+                ('拖拽时长 / 0.01～5秒', self.h.drag_time, 5),
+                ('动作等待倍率 / 0.01～3', self.h.action_multiplier, 3)]):
+            self.label(entries, label, 9, MUTED).grid(row=4, column=col, sticky='w', pady=(12, 7))
+            field = tk.Spinbox(entries, from_=.01, to=upper, increment=.01, textvariable=variable,
+                               bg=DEEP, fg=TEXT, insertbackground=GOLD, buttonbackground=LINE,
+                               disabledbackground=DEEP, disabledforeground=MUTED,
+                               relief='flat', font=(FONT, 11), width=10)
+            field.grid(row=5, column=col, sticky='ew', padx=(0, 10), ipady=6)
+            self.edit_controls.append(field)
+        speed = self.button(entries, '应用速度设置', self.h.apply_timing_settings, edit=True)
+        speed.configure(font=(FONT, 9), padx=8, pady=7)
+        speed.grid(row=5, column=2, sticky='ew')
+        self.label(entries, '刷新等待最低0.01秒；倍率1为原速，越小越快。\n姓名多帧复核独立计时，截图和游戏响应耗时另计。',
+                   9, MUTED, justify='left', wraplength=420).grid(row=6, column=0, columnspan=3, sticky='w', pady=(10, 4))
+        preset = self.button(entries, '填入建议速度（10%余量）', self.h.fill_recommended_speed, edit=True)
+        preset.configure(font=(FONT, 9), pady=7)
+        preset.grid(row=7, column=0, columnspan=3, sticky='ew', pady=(4, 4))
+        self.label(entries, '本机一分钟测速', 11, GOLD, bold=True).grid(row=8, column=0, columnspan=3, sticky='w', pady=(16, 6))
+        self.calibration_label = self.label(entries, self.h.calibration_caption(), 9, MUTED, justify='left', wraplength=420)
+        self.calibration_label.grid(row=9, column=0, columnspan=3, sticky='w', pady=(0, 8))
+        self.measure_button = self.button(entries, '统计一分钟', self.h.request_minute_calibration)
+        self.measure_button.configure(font=(FONT, 9), pady=7)
+        self.measure_button.grid(row=10, column=0, sticky='ew', padx=(0, 10))
+        self.button(entries, '填入测速建议', self.h.fill_measured_speed, edit=True).grid(row=10, column=1, columnspan=2, sticky='ew')
+        self.label(entries, '满60秒后生成建议并继续循环；暂停后填入，可自行修改。\n完整数据见程序目录 speed_calibration.txt / .json。',
+                   9, MUTED, justify='left', wraplength=420).grid(row=11, column=0, columnspan=3, sticky='w', pady=(8, 4))
         self.label(right, '输入方式', 9, MUTED).pack(anchor='w', padx=18, pady=(0, 6))
         combo = ttk.Combobox(right, textvariable=self.h.input_choice, state='readonly', style='App.TCombobox',
                              values=['前台输入（推荐）', '窗口消息（兼容）'], font=(FONT, 10))
@@ -435,4 +467,7 @@ class HelperUI:
         self.funds_policy_label.configure(text=policy.caption, fg=GREEN if policy.mode == 'normal' else GOLD)
         eligible = [t.name for t in self.h.target_library.enabled() if policy.allows(t)]
         self.target_summary.configure(text='、'.join(eligible) if eligible else '当前资金状态下暂无可购买目标')
+        self.calibration_label.configure(text=self.h.calibration_caption())
+        measuring = self.h.minute_calibration.progress()[0] == 'measuring'
+        self.measure_button.configure(state='disabled' if preview or measuring else 'normal')
         self.root.after(200, self._tick)

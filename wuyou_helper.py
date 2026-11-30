@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import math
+from collections import deque
 from pathlib import Path
 from app_paths import data_dir, resource_path, APP_NAME, APP_VERSION, init_frozen_runtime
 init_frozen_runtime()
@@ -20,6 +21,12 @@ from purchase_policy import PurchasePolicy
 from item_targets import ItemLibrary
 from item_automation import InventorySettings, ItemAutomation
 from inventory_vision import IconDetection, partial_icon
+from runtime_timing import TimingSettings, recommend_timing
+from shop_recognition import scan_shop
+from performance_stats import PERFORMANCE
+from sale_verification import UnitSignature
+from diagnostic_writer import DiagnosticWriter, write_diagnostics
+from minute_calibration import MinuteCalibration, measured_action
 
 try:
     import cv2
@@ -120,6 +127,7 @@ def load_settings():
         except ValueError:
             lower, upper = 20, 40
         settings['funds_low'], settings['funds_resume'] = lower, upper
+        settings.update(TimingSettings.load(settings).dump())
         return settings
     except (OSError, ValueError, TypeError, AttributeError):
         return {'sell_point': DEFAULT_SELL_POINT, 'input_method': 'sendinput', 'auto_sell': True,
@@ -128,6 +136,7 @@ def load_settings():
                 'sell_point_confirmed': False, 'coin_target_confirmed': False}
 
 
+@PERFORMANCE.measure('input_send')
 def send_input(event):
     ctypes.set_last_error(0)
     if user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(INPUT)) != 1:
@@ -163,6 +172,7 @@ def absolute_mouse_move(x, y):
     send_input(event)
 
 
+@PERFORMANCE.measure('input_send')
 def window_message(handle, message, wparam=0, lparam=0, post=False):
     """MAA-style addressed input; bound synchronous calls so Stop stays usable."""
     ctypes.set_last_error(0)
@@ -185,12 +195,14 @@ def message_key(handle, key, up=False):
     window_message(handle, 0x0101 if up else 0x0100, key, lparam)
 
 
+@PERFORMANCE.measure('image_check')
 def shop_change(before, after):
     # Card artwork only: exclude the animated bottom borders and the battle area.
     region = (175, 770, 1430, 950)
     return float(np.mean(cv2.absdiff(gray(before.crop(region)), gray(after.crop(region)))))
 
 
+@PERFORMANCE.measure('image_check')
 def patch_change(before, after, region):
     return float(np.mean(cv2.absdiff(gray(before.crop(region)), gray(after.crop(region)))))
 
@@ -219,6 +231,7 @@ def geometry(handle):
     return point.x, point.y, w, h
 
 
+@PERFORMANCE.measure('capture')
 def capture(handle):
     if user32.GetForegroundWindow() != handle:
         raise RuntimeError('已暂停：游戏不在前台。切回游戏后按 F8 继续。')
@@ -231,9 +244,10 @@ def gray(image):
     return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2GRAY)
 
 
+@PERFORMANCE.measure('name_match')
 def find(image, template, region):
     x1, y1, x2, y2 = region
-    crop = gray(image)[y1:y2, x1:x2]
+    crop = gray(image.crop(region))
     th, tw = template.shape
     if th > crop.shape[0] or tw > crop.shape[1]:
         raise RuntimeError('模板太大，请重新框选文字。')
@@ -241,9 +255,10 @@ def find(image, template, region):
     return score, (x1 + point[0] + tw / 2, y1 + point[1] + th / 2)
 
 
+@PERFORMANCE.measure('coin_match')
 def find_coin(image, template, region=COIN_REGION):
     x1, y1, x2, y2 = region
-    crop = gray(image)[y1:y2, x1:x2]
+    crop = gray(image.crop(region))
     best = (-1.0, None)
     for scale in (0.9, 0.95, 1.0, 1.05, 1.1):
         pattern = cv2.resize(template, None, fx=scale, fy=scale)
@@ -270,6 +285,12 @@ class Helper:
     def __init__(self, preview=False):
         self.root = tk.Tk()
         self.preview = preview
+        self.performance_enabled = True
+        self.diagnostic_writer = DiagnosticWriter(BASE/'diagnostics')
+        self.minute_calibration = MinuteCalibration()
+        self.minute_calibration.load(BASE/'speed_calibration.json')
+        self.calibration_requested = threading.Event()
+        self._minute_loop_active = False
         self.root.title(f'{APP_NAME} v{APP_VERSION}' + (' · 界面预览' if preview else ''))
         icon = resource_path('resources/app.ico')
         if icon.exists():
@@ -298,6 +319,12 @@ class Helper:
         self.threshold = tk.StringVar(value='0.93')
         self.limit = tk.StringVar(value='200')
         settings = load_settings()
+        self.balance_ocr_enabled = tk.BooleanVar(value=settings.get('balance_ocr_enabled', True) is not False)
+        self.purchase_policy.enabled = self.balance_ocr_enabled.get()
+        self.timing = TimingSettings.load(settings)
+        self.delay.set(str(self.timing.refresh_delay))
+        self.drag_time = tk.StringVar(value=str(self.timing.drag_duration))
+        self.action_multiplier = tk.StringVar(value=str(self.timing.action_wait_multiplier))
         self.funds_low = tk.StringVar(value=str(settings.get('funds_low', 20)))
         self.funds_resume = tk.StringVar(value=str(settings.get('funds_resume', 40)))
         self.purchase_policy.set_thresholds(int(self.funds_low.get()), int(self.funds_resume.get()))
@@ -361,6 +388,8 @@ class Helper:
             settings['inventory'] = self.inventory_settings.dump()
         policy = self.get_purchase_policy()
         settings['funds_low'], settings['funds_resume'] = policy.low_balance, policy.resume_balance
+        settings.update(getattr(self, 'timing', TimingSettings()).dump())
+        settings['balance_ocr_enabled'] = self.get_purchase_policy().enabled
         path = BASE / 'helper_settings.json'
         temporary = path.with_suffix('.tmp')
         temporary.write_text(json.dumps(settings, indent=2), encoding='utf-8')
@@ -372,6 +401,149 @@ class Helper:
         self.inventory_settings.destroy_mode = 'key' if self.item_destroy_mode.get().startswith('选中') else 'drag'
         if save:
             self.save_settings()
+
+    def sync_timing_settings(self, save=False):
+        if not hasattr(self, 'delay'):
+            return True
+        try:
+            current = getattr(self, 'timing', TimingSettings())
+            self.timing = TimingSettings(float(self.delay.get()),
+                float(self.drag_time.get()) if hasattr(self, 'drag_time') else current.drag_duration,
+                float(self.action_multiplier.get()) if hasattr(self, 'action_multiplier') else current.action_wait_multiplier)
+        except (ValueError, TypeError) as error:
+            self.status.set(str(error))
+            return False
+        if save:
+            self.save_settings()
+        return True
+
+    def apply_timing_settings(self):
+        if self.can_configure() and self.sync_timing_settings(save=True):
+            t = self.timing
+            self.say(f'速度已保存：刷新{t.refresh_delay:g}秒，拖拽{t.drag_duration:g}秒，动作等待×{t.action_wait_multiplier:g}。')
+
+    def fill_recommended_speed(self):
+        if not self.can_configure():
+            return
+        try:
+            report = json.loads((BASE/'diagnostics/latest_performance.json').read_text(encoding='utf-8'))
+            if not isinstance(report, dict):
+                report = {}
+        except (OSError, ValueError):
+            report = {}
+        t = recommend_timing(report, len(self.target_library.enabled()))
+        self.delay.set(f'{t.refresh_delay:.2f}')
+        self.drag_time.set(f'{t.drag_duration:.2f}')
+        self.action_multiplier.set(f'{t.action_wait_multiplier:.2f}')
+        self.say(f'已填入候选速度：{t.refresh_delay:.2f}秒 / {t.drag_duration:.2f}秒 / ×{t.action_wait_multiplier:.2f}。含10%余量，需实机试跑；点击“应用速度设置”保存。')
+
+    def request_minute_calibration(self):
+        if getattr(self, 'preview', False):
+            return
+        if not (self.continuous.get() and self.auto_sell.get() and self.auto_collect.get()):
+            self.status.set('一分钟测速需要启用连续循环、自动卖出和自动收金币。')
+            return
+        if self.minute_calibration.progress()[0] == 'measuring':
+            self.status.set('正在统计本分钟，F9可随时停止；完成后会生成建议。')
+            return
+        self.calibration_requested.set()
+        self.say('已准备一分钟测速：按F8并切回游戏。沿用当前参数运行60秒，生成建议后继续循环，不自动改速。')
+
+    def fill_measured_speed(self):
+        if not self.can_configure():
+            return
+        report = self.minute_calibration.last_result
+        if not report or not report.get('candidate'):
+            self.status.set('还没有可用的一分钟测速建议；请先测速并采集足够样本。')
+            return
+        t = TimingSettings(**report['candidate'])
+        self.delay.set(f'{t.refresh_delay:.2f}')
+        self.drag_time.set(f'{t.drag_duration:.2f}')
+        self.action_multiplier.set(f'{t.action_wait_multiplier:.2f}')
+        self.say('已填入本机一分钟测速建议（含10%余量），可自行修改；点击“应用速度设置”或F8开始时保存。')
+
+    def calibration_caption(self):
+        state, elapsed = self.minute_calibration.progress()
+        if state == 'measuring':
+            return (f'本机测速：{elapsed:.0f}/60秒；保持游戏前台，参数保持原样。' if elapsed < 60 else
+                    '一分钟统计已满，等待当前操作安全结束后生成报告。')
+        if self.calibration_requested.is_set():
+            return '测速已准备，按F8开始连续循环；F9可随时停止。'
+        report = self.minute_calibration.last_result
+        if report:
+            average = report.get('mean_round_seconds')
+            text = f'上次本机测速：60秒完成{report["completed_cycles"]}轮'
+            if average:
+                text += f'，平均{average:.2f}秒/轮（含搜索）'
+            operation = report.get('mean_operation_seconds')
+            projected = report.get('projected_round_seconds')
+            if operation:
+                text += f'\n买卖收金币平均{operation:.2f}秒'
+            if projected:
+                text += f'；理论候选{projected:.2f}秒/轮'
+            candidate = report.get('candidate')
+            if candidate:
+                text += f'\n建议：刷新{candidate["refresh_delay"]:.2f}秒 / 拖拽{candidate["drag_duration"]:.2f}秒 / ×{candidate["action_wait_multiplier"]:.2f}'
+            else:
+                text += '\n样本不足，未生成参数建议。'
+            if report.get('coverage') and not all(report['coverage'].values()):
+                text += '\n样本不足的项目沿用原值，详见测速报告。'
+            if state == 'interrupted':
+                text += '\n本次测速中断，保留上次完整结果。'
+            return text
+        return '本机尚未完成测速。先点“统计一分钟”，再按F8；中途停止不生成新建议。'
+
+    def publish_calibration(self, report):
+        try:
+            path = BASE/('speed_calibration.json' if report['complete'] else 'speed_calibration_partial.json')
+            temporary = path.with_suffix('.tmp')
+            temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+            temporary.replace(path)
+            if report['complete']:
+                average = report.get('mean_round_seconds')
+                projected = report.get('projected_round_seconds')
+                text = ['本机一分钟测速（不自动应用参数）', f'有效统计：{report["measured_seconds"]:.0f}秒',
+                    f'完成：{report["completed_cycles"]}轮，{report["coin_icons"]}处金币图标',
+                    f'平均每轮含搜索：{average:.3f}秒' if average else '未完成整轮：平均每轮样本不足',
+                    f'平均买卖收金币：{report["mean_operation_seconds"]:.3f}秒' if report.get('mean_operation_seconds') else '',
+                    f'理论候选每轮：{projected:.3f}秒（假设动作一次成功）' if projected else '',
+                    '当前参数：'+json.dumps(report['current'], ensure_ascii=False),
+                    '建议参数：'+json.dumps(report['candidate'], ensure_ascii=False),
+                    '各步骤平均毫秒：'+json.dumps({k: v['mean_ms'] for k, v in report['stages'].items()}, ensure_ascii=False),
+                    *report['notes']]
+                (BASE/'speed_calibration.txt').write_text('\n'.join(filter(None, text))+'\n', encoding='utf-8')
+        except OSError:
+            logger.exception('一分钟测速报告保存失败')
+        if report['complete']:
+            self.say(f'一分钟测速完成：{report["completed_cycles"]}轮。建议已生成，自动循环继续；暂停后可填入并自行修改。')
+        else:
+            logger.info('一分钟测速中断：仅统计%.2f秒，未替换上次完整结果。', report['measured_seconds'])
+
+    def poll_minute_calibration(self):
+        session = getattr(self, 'minute_calibration', None)
+        if session is None:
+            return
+        if self.calibration_requested.is_set():
+            self.calibration_requested.clear()
+            session.start(getattr(self, 'timing', TimingSettings()), len(self.active_targets))
+            PERFORMANCE.set_observer(session)
+            self.say('开始本机一分钟测速；当前参数不变，满60秒后给出建议。')
+        report = session.finish_if_due()
+        if report is not None:
+            PERFORMANCE.set_observer(None)
+            self.publish_calibration(report)
+
+    def wait_action(self, seconds):
+        category = 'drag' if getattr(self, '_wait_tag', 'fixed') == 'drag' else 'scaled'
+        return self.tagged_wait(getattr(self, 'timing', TimingSettings()).action_delay(seconds), category)
+
+    def tagged_wait(self, seconds, category):
+        previous = getattr(self, '_wait_tag', 'fixed')
+        self._wait_tag = category
+        try:
+            return self.wait(seconds)
+        finally:
+            self._wait_tag = previous
 
     def sync_funds_settings(self, save=False):
         if not hasattr(self, 'funds_low'):
@@ -390,12 +562,27 @@ class Helper:
             policy = self.get_purchase_policy()
             self.say(f'资金保护已保存：低于{policy.low_balance}仅买乌有，达到{policy.resume_balance}恢复其他购买。')
 
+    def apply_balance_ocr(self):
+        if not self.can_configure():
+            return
+        policy = self.get_purchase_policy()
+        policy.enabled = self.balance_ocr_enabled.get()
+        policy.observe(None)
+        self.balance = self.balance_start = None
+        self.balance_seen = ''
+        self.balance_error = '' if policy.enabled else '余额OCR已关闭，资金保护暂停。'
+        self.save_settings()
+        self.say('余额OCR已开启，将重新读取余额。' if policy.enabled else
+                 '余额OCR已关闭，资金保护暂停；所有勾选目标仍可购买。遮挡金币需开启OCR验证。')
+
     def prepare_items(self, handle):
         controller = getattr(self, 'item_automation', None)
         return (0, 0) if controller is None else controller.process_inventory(handle)
 
     def start_item_task(self):
         if not self.can_configure():
+            return
+        if not self.sync_timing_settings(save=True):
             return
         from dataclasses import replace
         self.sync_item_settings(save=False)
@@ -519,6 +706,9 @@ class Helper:
                 self.status.set('正在结束当前动作并释放输入，请稍候。')
                 self.root.after(40, finish)
             else:
+                writer = getattr(self, 'diagnostic_writer', None)
+                if writer is not None:
+                    writer.flush(2.)
                 self.root.destroy()
         finish()
 
@@ -734,6 +924,8 @@ class Helper:
         targets = self.target_library.enabled()
         if not self.sync_funds_settings():
             return
+        if not self.sync_timing_settings():
+            return
         if not targets and not (getattr(self, 'items_auto', None) and self.items_auto.get() and any(t.can_buy for t in self.item_library.targets)):
             self.status.set('请在“目标干员”页添加姓名模板，并勾选至少一个目标。')
             return
@@ -744,10 +936,10 @@ class Helper:
         self.active_targets = list(targets)
         try:
             delay, threshold, limit = float(self.delay.get()), float(self.threshold.get()), int(self.limit.get())
-            if not (0.5 <= delay <= 10 and 0.85 <= threshold <= 0.99 and 1 <= limit <= 10000):
+            if not (0.01 <= delay <= 10 and 0.85 <= threshold <= 0.99 and 1 <= limit <= 10000):
                 raise ValueError()
         except ValueError:
-            self.status.set('等待秒数0.5～10，阈值0.85～0.99，刷新次数1～10000。')
+            self.status.set('等待秒数0.01～10，阈值0.85～0.99，刷新次数1～10000。')
             return
         self.input_method = 'message' if self.input_choice.get().startswith('窗口消息') else 'sendinput'
         self.sell_enabled = self.auto_sell.get()
@@ -789,6 +981,8 @@ class Helper:
         if self.templates.get('free') is None:
             self.status.set('请先框选 FREE 标记，再测试刷新。')
             return
+        if not self.sync_timing_settings(save=True):
+            return
         self.busy = True
         self.input_method = 'message' if self.input_choice.get().startswith('窗口消息') else 'sendinput'
         self.running.set()
@@ -804,7 +998,7 @@ class Helper:
             before = self.ensure_free(handle)
             if before is None:
                 return
-            if not self.refresh(handle) or not self.verify_refresh(handle, before, 1.2, save=True, max_attempts=1):
+            if not self.refresh(handle) or not self.verify_refresh(handle, before, getattr(self, 'timing', TimingSettings()).refresh_delay, save=True, max_attempts=1):
                 return
             self.say('D测试完成：已确认商店卡面变化，自动暂停，未购买。')
         except Exception as error:
@@ -831,7 +1025,7 @@ class Helper:
             if attempt == 0:
                 self.say('FREE 暂未识别，等待标记稳定后自动复核。')
             if attempt+1 < FREE_CHECK_FRAMES:
-                if not self.wait(.15):
+                if not self.wait_action(.15):
                     return None
                 frame = capture(handle)
         self.save_free_diagnostics(frame, scores)
@@ -846,17 +1040,18 @@ class Helper:
             'scores': scores, 'threshold': FREE_THRESHOLD, 'region': FREE_REGION,
             'time': time.strftime('%Y-%m-%d %H:%M:%S')}, ensure_ascii=False, indent=2), encoding='utf-8')
 
-    def verify_refresh(self, handle, before, delay, save=False, max_attempts=3):
+    @measured_action('refresh_ready')
+    def verify_refresh(self, handle, before, delay, save=False, max_attempts=3, search_threshold=None):
         # The caller has already sent the first D. Retries share the run's limit.
         self.refresh_attempts = 1
         for attempt in range(1, max_attempts + 1):
-            if not self.wait(delay):
+            if not self.tagged_wait(delay, 'refresh'):
                 return False
             after = capture(handle)
             change = shop_change(before, after)
             if change < 8:
                 # Wait for a late response before deciding to resend D.
-                if not self.wait(0.6):
+                if not self.wait_action(0.6):
                     return False
                 after = capture(handle)
                 change = shop_change(before, after)
@@ -866,6 +1061,14 @@ class Helper:
                 break
             if not self.running.is_set():
                 return False
+            if search_threshold is not None:
+                _, score, _ = self.find_operator(after, search_threshold)
+                controller = getattr(self, 'item_automation', None)
+                hint = max(.80, search_threshold-.07)
+                if score >= hint or (controller and controller.find_purchase(after, hint)):
+                    self.say('发现疑似目标，停止重试 D，返回多帧复核。')
+                    self._shop_snapshot = (time.monotonic(), handle, after)
+                    return 'rescan'
             checked = self.ensure_free(handle, after)
             if checked is None:
                 return False
@@ -888,8 +1091,20 @@ class Helper:
         if change < 8:
             raise RuntimeError(f'D刷新已尝试{self.refresh_attempts}次，商店仍未确认变化（差异{change:.1f}），自动暂停。'
                                '详见 helper.log 和 diagnostics。')
+        self._shop_snapshot = (time.monotonic(), handle, after)
         return True
 
+    def next_shop_frame(self, handle):
+        cached = getattr(self, '_shop_snapshot', None)
+        self._shop_snapshot = None
+        items = getattr(self, 'inventory_settings', None)
+        if cached and cached[1] == handle and time.monotonic()-cached[0] <= .25 and not (items and items.enabled):
+            if user32.GetForegroundWindow() != handle or user32.IsIconic(handle):
+                raise RuntimeError('已暂停：游戏不在前台。')
+            return cached[2]
+        return capture(handle)
+
+    @PERFORMANCE.measure('wait')
     def wait(self, seconds):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
@@ -898,7 +1113,7 @@ class Helper:
             if self.active_handle is not None:
                 if user32.GetForegroundWindow() != self.active_handle or user32.IsIconic(self.active_handle):
                     raise RuntimeError('已暂停：游戏不在前台。切回游戏后按 F8 继续。')
-            time.sleep(0.025)
+            time.sleep(min(.01, max(0., deadline-time.monotonic())))
         return self.running.is_set()
 
     def click(self, handle, point, count=1):
@@ -918,7 +1133,7 @@ class Helper:
             # MaaFramework PostMessageWithCursorPos: align the real cursor AND
             # address the mouse messages to the game's client coordinates.
             window_message(handle, 0x0006, 1, post=True)  # WM_ACTIVATE / WA_ACTIVE
-            if not self.wait(0.01):
+            if not self.wait_action(0.01):
                 return False
             window_message(handle, 0x0200, 0, lparam, post=True)  # WM_MOUSEMOVE
         for index in range(count):
@@ -929,18 +1144,19 @@ class Helper:
             else:
                 mouse_event(0x0002)
             try:
-                if not self.wait(0.05):
+                if not self.wait_action(0.05):
                     return False
             finally:
                 if message_mode:
                     window_message(handle, 0x0202, 0, lparam, post=True)  # WM_LBUTTONUP
                 else:
                     mouse_event(0x0004)
-            if index + 1 < count and not self.wait(0.08):
+            if index + 1 < count and not self.wait_action(0.08):
                 return False
         return True
 
-    def drag(self, handle, start, end, duration=0.65):
+    @measured_action('drag')
+    def drag(self, handle, start, end, duration=None):
         """MAA-style down -> paced moves -> up, with an unconditional release."""
         if not self.running.is_set():
             return False
@@ -948,8 +1164,9 @@ class Helper:
             raise RuntimeError('已暂停：游戏不在前台，未拖拽。')
         if not all(0 <= p[0] < SIZE[0] and 0 <= p[1] < SIZE[1] for p in (start, end)):
             raise RuntimeError('拖拽坐标超出游戏客户区。')
-        if not 0.15 <= duration <= 5:
-            raise ValueError('拖拽时长必须为0.15～5秒。')
+        duration = getattr(self, 'timing', TimingSettings()).drag_duration if duration is None else duration
+        TimingSettings.validate(duration, .01, 5., '拖拽时长')
+        settle = min(1., duration/.65)
         original = geometry(handle)
         x, y, w, h = original
         message_mode = self.input_method == 'message'
@@ -975,7 +1192,7 @@ class Helper:
 
         if message_mode:
             window_message(handle, 0x0006, 1, post=True)
-        if not move(start, False) or not self.wait(0.08):
+        if not move(start, False) or not self.wait_action(0.08*settle):
             return False
         try:
             if not self.running.is_set() or user32.GetForegroundWindow() != handle:
@@ -984,9 +1201,9 @@ class Helper:
                 window_message(handle, 0x0201, 1, last_client[0] | (last_client[1] << 16), post=True)
             else:
                 mouse_event(0x0002)
-            if not self.wait(0.12):
+            if not self.wait_action(0.12*settle):
                 return False
-            steps = max(6, round(duration/0.025))
+            steps = max(2, round(duration/0.025))
             started = time.monotonic()
             for index in range(1, steps+1):
                 progress = index/steps
@@ -997,7 +1214,7 @@ class Helper:
                     return False
                 if not move(point, True):
                     return False
-            if not self.wait(0.12):
+            if not self.wait_action(0.12*settle):
                 return False
         finally:
             # Also release on F9, lost focus, a moved window or an input error.
@@ -1016,6 +1233,8 @@ class Helper:
             return
         if self.templates.get('coin') is None:
             self.status.set('请先点⑤框选地面金币。')
+            return
+        if not self.sync_timing_settings(save=True):
             return
         self.input_method = 'message' if self.input_choice.get().startswith('窗口消息') else 'sendinput'
         self.save_settings()
@@ -1051,12 +1270,22 @@ class Helper:
             raise RuntimeError('缺少金币模板，请先点⑤框选地面金币。')
         count = 0
         first = None
+        seed = getattr(self, '_coin_seed', None)
+        self._coin_seed = None
+        items = getattr(self, 'inventory_settings', None)
+        pending = deque(seed[2] if seed and seed[1] == handle and time.monotonic()-seed[0] <= .35
+                        and not (items and items.enabled) else [])
         while self.running.is_set():
             # One dark/glint frame is not evidence that the ground is empty.
             for frame in range(COIN_SCAN_FRAMES):
-                if frame and not self.wait(.12):
+                if not self.running.is_set():
                     return None
-                before = capture(handle)
+                if pending:
+                    before = pending.popleft()
+                else:
+                    if frame and not self.wait_action(.12):
+                        return None
+                    before = capture(handle)
                 self.read_balance(before)
                 if first is None:
                     first = before
@@ -1076,7 +1305,7 @@ class Helper:
             cx, cy = map(round, point)
             local = (max(0, cx-40), max(0, cy-40), min(SIZE[0], cx+40), min(SIZE[1], cy+40))
             for frame in range(COIN_CONFIRM_FRAMES):
-                if not self.wait(.12):
+                if not self.wait_action(.12):
                     return None
                 confirm = capture(handle)
                 stable_hit = self.coin_detection(confirm, template, local)
@@ -1095,21 +1324,24 @@ class Helper:
                     raise RuntimeError('遮挡金币需读取可信余额验证收取，请先校准余额区域。')
             if not self.drag(handle, stable_hit.grab, self.coin_target):
                 return None
-            if not self.wait(0.6):
+            if not self.wait_action(0.6):
                 return None
             px, py = map(round, stable_point)
             region = (max(0, px-35), max(0, py-35), min(SIZE[0], px+35), min(SIZE[1], py+35))
             absent = present = 0
+            clear_frames = []
             for frame in range(8):
-                if frame and not self.wait(.14):
+                if frame and not self.wait_action(.14):
                     return None
                 after = capture(handle)
                 remaining = self.coin_detection(after, template, region).score
                 if remaining >= .8:
                     present += 1
                     absent = 0
+                    clear_frames.clear()
                 else:
                     absent += 1
+                    clear_frames.append(after)
                 logger.info('金币拖拽后多帧检查：frame=%s score=%.4f 连续未见=%s 仍在=%s',
                             frame+1, remaining, absent, present)
                 if absent >= COIN_ABSENT_FRAMES or present >= 2:
@@ -1124,6 +1356,9 @@ class Helper:
             self._coin_observed = {k: value for k, value in getattr(self, '_coin_observed', {}).items()
                                    if math.dist(value[0], stable_point) >= 30}
             count += 1
+            # These are five distinct, already captured full frames. Inspect the
+            # whole inventory in them before taking five redundant new pictures.
+            pending = deque(clear_frames[-COIN_SCAN_FRAMES:])
             self.say(f'已确认{count}处金币图标消失，继续查找地面金币。')
         return None
 
@@ -1150,8 +1385,12 @@ class Helper:
         folder.mkdir(exist_ok=True)
         stamp = (time.strftime('%Y%m%d_%H%M%S') + '_coin' if failed or not self.loop_enabled
                  else 'latest_coin')
-        before.save(folder / (stamp + '_before.png'))
-        after.save(folder / (stamp + '_after.png'))
+        images = [(folder/(stamp+'_before.png'), before), (folder/(stamp+'_after.png'), after)]
+        writer = getattr(self, 'diagnostic_writer', None)
+        if writer is not None and not failed:
+            writer.submit_latest('coin', images)
+        else:
+            write_diagnostics(images)
 
     def get_purchase_policy(self):
         if not hasattr(self, 'purchase_policy'):
@@ -1166,6 +1405,10 @@ class Helper:
             self.say('资金策略：'+policy.caption.replace('\n', '；'))
 
     def read_balance(self, image, force=False):
+        if not self.get_purchase_policy().enabled:
+            # A numeric sentinel bypasses optional-purchase "unknown amount"
+            # gates without publishing an invented balance to the dashboard.
+            return 0
         # Failed OCR keeps the displayed amount but cannot authorize other purchases.
         if not hasattr(self, 'balance_reader'):
             self.get_purchase_policy().observe(None)
@@ -1223,6 +1466,7 @@ class Helper:
             self.busy = False
             self.current_phase = 'idle'
 
+    @measured_action('key')
     def press_key(self, handle, key, label):
         if not self.running.is_set():
             return False
@@ -1232,13 +1476,13 @@ class Helper:
         if message_mode:
             # MAA PC defaults to SendMessage keyboard input.
             window_message(handle, 0x0006, 1)  # WM_ACTIVATE / WA_ACTIVE
-            if not self.wait(0.01):
+            if not self.wait_action(0.01):
                 return False
             message_key(handle, key)
         else:
             keyboard_event(key)
         try:
-            if not self.wait(0.05):
+            if not self.wait_action(0.05):
                 return False
         finally:
             if message_mode:
@@ -1251,92 +1495,170 @@ class Helper:
     def refresh(self, handle):
         return self.press_key(handle, 0x44, 'D')
 
-    def sell_after_purchase(self, handle, before, shop_point, delay, operator_name='目标干员'):
-        if not self.wait(max(0.85, delay)):
+    def park_cursor(self, handle):
+        if not self.running.is_set():
             return False
-        bought = capture(handle)
-        self.read_balance(bought)
+        if user32.GetForegroundWindow() != handle or user32.IsIconic(handle):
+            raise RuntimeError('已暂停：游戏不在前台，未移动指针。')
+        x, y, w, h = geometry(handle)
+        if not user32.SetCursorPos(x+round(20*w/SIZE[0]), y+round(20*h/SIZE[1])):
+            raise RuntimeError('无法移开鼠标指针，已暂停。')
+        return self.running.is_set()
+
+    @measured_action('sale')
+    def sell_after_purchase(self, handle, before, shop_point, delay, operator_name='目标干员'):
+        if not self.wait_action(max(0.85, delay)):
+            return False
+        if not self.park_cursor(handle):
+            return False
         sx, sy = map(round, shop_point)
         card_region = (max(0, sx - 65), max(0, sy - 150), min(SIZE[0], sx + 65),
                        min(SIZE[1], sy + 25))
-        x, y = self.sell_point
-        unit_region = (max(0, x - 28), max(0, y - 25), min(SIZE[0], x + 28), min(SIZE[1], y + 25))
-        card_delta = patch_change(before, bought, card_region)
-        unit_delta = patch_change(before, bought, unit_region)
-        logger.info('买入后检查：卡片变化=%.3f 固定位置变化=%.3f 点位=%s',
-                    card_delta, unit_delta, self.sell_point)
-        if card_delta < 8 or unit_delta < 8:
-            self.save_trade_diagnostics(before, bought, failed=True)
-            raise RuntimeError('购买后未确认卡片及固定位置出现变化，已暂停，未点击卖出位置或按 X。')
+        trace = {'purchase': [], 'sale': []}
+        candidate = None
+        deadline = time.monotonic()+1.5
+        for frame in range(12):
+            bought = capture(handle)
+            card_delta = patch_change(before, bought, card_region)
+            evidence = candidate.evaluate(bought) if candidate else None
+            trace['purchase'].append(dict(card_delta=card_delta, evidence=evidence))
+            if card_delta >= 8 and evidence and evidence['present']:
+                signature = candidate
+                break
+            candidate = UnitSignature.build(before, bought, self.sell_point) if card_delta >= 8 else None
+            if frame == 11 or time.monotonic() >= deadline:
+                self.save_trade_diagnostics(before, bought, failed=True, evidence=trace)
+                raise RuntimeError('购买后未确认卡片及固定位置出现变化，已暂停，未点击卖出位置或按 X。请检查卖出点位或入场动画。')
+            if not self.wait(.06):
+                return False
+        self.read_balance(bought)
+        logger.info('买入后多帧确认：卡片变化=%.3f 新增特征=%s 点位=%s', card_delta, len(signature.patches), self.sell_point)
         if not self.click(handle, self.sell_point):
             return False
-        if not self.wait(0.25):
+        if not self.wait_action(0.25):
             return False
         if not self.press_key(handle, 0x58, 'X'):
             return False
-        if not self.wait(0.75):
+        if not self.park_cursor(handle):
             return False
-        sold = capture(handle)
-        self.read_balance(sold, force=True)
-        remaining = patch_change(before, sold, unit_region)
-        sale_delta = patch_change(bought, sold, unit_region)
-        if sale_delta < 8 or remaining >= max(12, unit_delta * 0.7):
-            if not self.wait(0.5):
-                return False
+        if not self.wait_action(0.75):
+            return False
+        deadline = time.monotonic()+1.5
+        gone_streak = 0
+        sale_frames = []
+        for frame in range(12):
             sold = capture(handle)
-            remaining = patch_change(before, sold, unit_region)
-            sale_delta = patch_change(bought, sold, unit_region)
-        logger.info('X卖出后检查：位置变化=%.3f 与买入前差异=%.3f', sale_delta, remaining)
-        failed = sale_delta < 8 or remaining >= max(12, unit_delta * 0.7)
-        self.save_trade_diagnostics(before, bought, sold, failed=failed)
+            sale_frames.append(sold)
+            evidence = signature.evaluate(sold)
+            trace['sale'].append(evidence)
+            gone_streak = gone_streak+1 if evidence['gone'] else 0
+            logger.info('X卖出多帧确认：frame=%s 特征消失=%s/%s 特征仍在=%s 连续确认=%s',
+                        frame+1, evidence['gone_votes'], evidence['patches'], evidence['present_votes'], gone_streak)
+            if gone_streak >= 2:
+                break
+            if frame == 11 or time.monotonic() >= deadline:
+                break
+            if not self.wait(.06):
+                return False
+        self.read_balance(sold, force=True)
+        failed = gone_streak < 2
+        self.save_trade_diagnostics(before, bought, sold, failed=failed, evidence=trace)
         if failed:
-            self.say('已点击固定位置并按一次 X，但未确认干员离开，自动暂停。请查看 diagnostics 截图。')
+            self.say('已点击固定位置并按一次 X，但多帧仍未确认干员离开，自动暂停，未重复按 X。请查看 diagnostics 截图和特征记录。')
             return False
+        self._coin_seed = (time.monotonic(), handle, sale_frames[-2:])
         if self.collect_enabled:
             self.say(f'已确认{operator_name}卖出，准备收取地面金币。')
         else:
-            self.say(f'已购买{operator_name}，点击固定位置后按 X 卖出；已确认位置恢复，自动暂停。')
+            self.say(f'已购买{operator_name}，点击固定位置后按 X 卖出；已确认干员离开，自动暂停。')
         return True
 
-    def save_trade_diagnostics(self, before, bought, sold=None, failed=False):
+    def save_trade_diagnostics(self, before, bought, sold=None, failed=False, evidence=None):
         folder = BASE / 'diagnostics'
         folder.mkdir(exist_ok=True)
         stamp = (time.strftime('%Y%m%d_%H%M%S') + '_trade' if failed or not self.loop_enabled
                  else 'latest_trade')
-        for label, frame in (('before', before), ('bought', bought), ('sold', sold)):
-            if frame is not None:
-                frame.save(folder / (stamp + '_' + label + '.png'))
+        images = [(folder/(stamp+'_'+label+'.png'), frame)
+                  for label, frame in (('before', before), ('bought', bought), ('sold', sold)) if frame is not None]
+        metadata = (folder/(stamp+'_evidence.json'), evidence) if evidence is not None else None
+        writer = getattr(self, 'diagnostic_writer', None)
+        if writer is not None and not failed:
+            writer.submit_latest('trade', images, metadata)
+        else:
+            write_diagnostics(images, metadata)
+
+    def record_shop_uncertainty(self, decision, threshold):
+        folder = BASE/'diagnostics'
+        folder.mkdir(exist_ok=True)
+        decision.image.crop(SHOP_REGION).save(folder/'latest_shop_uncertain.png')
+        (folder/'latest_shop_uncertain.json').write_text(json.dumps({
+            'threshold': threshold, 'frames': decision.trace, 'samples': decision.samples,
+            'time': time.strftime('%Y-%m-%d %H:%M:%S')}, ensure_ascii=False, indent=2), encoding='utf-8')
+
+    def report_performance(self, report):
+        try:
+            folder = BASE/'diagnostics'
+            folder.mkdir(exist_ok=True)
+            report['completed_cycles'] = self.stats['cycles']
+            report['refreshes'] = self.stats['refreshes']
+            report['timings'] = getattr(self, 'timing', TimingSettings()).dump()
+            report['recommended_candidate'] = recommend_timing(report, len(self.active_targets)).dump()
+            report['recommendation_margin'] = .10
+            report['recommendation_game_limit_calibrated'] = False
+            (folder/'latest_performance.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+        except OSError:
+            logger.exception('性能记录保存失败')
+        labels = {'capture': '截图', 'name_match': '姓名检索', 'balance_ocr': '余额OCR',
+                  'coin_match': '金币检索', 'free_match': 'FREE', 'image_check': '画面复核',
+                  'sale_check': '买卖特征复核', 'input_send': '输入发送', 'wait': '主动等待'}
+        parts = [f'{labels.get(key, key)}{value["total_ms"]:.0f}ms' for key, value in report['stages'].items()]
+        text = f'性能汇总：总计{report["elapsed_ms"]/1000:.2f}秒；'+ '，'.join(parts)+f'，其他{report["other_ms"]:.0f}ms。'
+        logger.info(text)
+        if getattr(self, 'ui', None):
+            self.root.after(0, lambda: self.ui.append_log(text))
 
     def run(self, delay, threshold, limit):
         refreshes = cycles = collected = 0
+        uncertain_rounds = 0
+        profiling = False
         self.stats = {'cycles': 0, 'refreshes': 0, 'coins': 0}
         self.balance_start = None
+        self._shop_snapshot = self._coin_seed = None
         self.current_phase = 'starting'
+        self._minute_loop_active = True
         try:
             if not self.wait(2):
                 return
+            if getattr(self, 'performance_enabled', False):
+                PERFORMANCE.start()
+                profiling = True
             handle = game_window()
             self.active_handle = handle
             while self.running.is_set():
+                self.poll_minute_calibration()
                 if self.prepare_items(handle) is None:
                     return
                 self.current_phase = 'search'
-                image = capture(handle)
+                image = self.next_shop_frame(handle)
                 self.read_balance(image)
-                target, score, point = self.find_operator(image, threshold)
-                if score >= threshold:
-                    self.current_target_name = target.name
-                    if not self.wait(0.18):
+                decision = scan_shop(image, self.find_operator, lambda: capture(handle), self.wait,
+                                     self.running.is_set, threshold)
+                if decision.state == 'stopped':
+                    return
+                if decision.state == 'uncertain':
+                    uncertain_rounds += 1
+                    self.record_shop_uncertainty(decision, threshold)
+                    if uncertain_rounds >= 3:
+                        self.say('商店已复检3轮仍无法确认目标，未点击或刷新。请检查 diagnostics/latest_shop_uncertain.png 并重新框选姓名模板。')
                         return
-                    confirm = capture(handle)
-                    th, tw = target.template.shape
-                    local = (max(SHOP_REGION[0], round(point[0]-tw/2-8)),
-                             max(SHOP_REGION[1], round(point[1]-th/2-8)),
-                             min(SHOP_REGION[2], round(point[0]+tw/2+8)),
-                             min(SHOP_REGION[3], round(point[1]+th/2+8)))
-                    again, point2 = find(confirm, target.template, local)
-                    if again < threshold or max(abs(point[0] - point2[0]), abs(point[1] - point2[1])) > 8:
-                        raise RuntimeError(f'已暂停：{target.name}卡片仍在变化，未点击。')
+                    self.say(f'姓名暂未稳定，保留当前商店自动复检（{uncertain_rounds}/3）。')
+                    continue
+                uncertain_rounds = 0
+                image = decision.image
+                if decision.state == 'target':
+                    target, again, point2 = decision.target, decision.score, decision.point
+                    self.current_target_name = target.name
+                    confirm = image
                     if not target.is_wuyou:
                         # Refresh the amount from this exact confirmation frame, before clicking.
                         amount = self.read_balance(confirm, force=True)
@@ -1344,6 +1666,8 @@ class Helper:
                             self.say(f'资金保护：本次跳过{target.name}，继续检索乌有或免费刷新。')
                             continue
                     self.current_phase = 'buy'
+                    if getattr(self, 'minute_calibration', None):
+                        self.minute_calibration.begin_trade()
                     if not self.click(handle, (point2[0], point2[1] - 105), count=2):
                         return
                     if not self.sell_enabled:
@@ -1362,6 +1686,8 @@ class Helper:
                     if count is None:
                         return
                     cycles += 1
+                    if getattr(self, 'minute_calibration', None):
+                        self.minute_calibration.cycle_completed(count)
                     collected += count
                     self.stats = {'cycles': cycles, 'refreshes': refreshes, 'coins': collected}
                     if not self.loop_enabled:
@@ -1369,8 +1695,6 @@ class Helper:
                         return
                     self.say(f'闭环完成{cycles}轮，累计收取{collected}处金币、刷新{refreshes}次；继续下一轮。')
                     self.current_phase = 'waiting'
-                    if not self.wait(0.5):
-                        return
                     continue
                 controller = getattr(self, 'item_automation', None)
                 candidate = controller.find_purchase(image, threshold) if controller else None
@@ -1402,22 +1726,36 @@ class Helper:
                 self.refresh_attempts = 1
                 try:
                     verified = self.verify_refresh(handle, image, delay,
-                                                   max_attempts=min(3, limit-refreshes))
+                                                   max_attempts=min(3, limit-refreshes), search_threshold=threshold)
                 finally:
                     refreshes += self.refresh_attempts
                     self.stats = {'cycles': cycles, 'refreshes': refreshes, 'coins': collected}
                 if not verified:
                     return
-                self.say(f'已确认商店变化，刷新{refreshes}次；继续检索已启用的目标。')
+                if verified == 'rescan':
+                    self.say(f'保留疑似目标并返回复核，累计刷新{refreshes}次。')
+                else:
+                    self.say(f'已确认商店变化，刷新{refreshes}次；继续检索已启用的目标。')
         except Exception as error:
             logger.exception('自动模式停止')
             self.say(str(error))
         finally:
+            self._minute_loop_active = False
+            session = getattr(self, 'minute_calibration', None)
+            if session is not None:
+                report = session.interrupt()
+                PERFORMANCE.set_observer(None)
+                if report is not None:
+                    self.publish_calibration(report)
             self.running.clear()
             self.active_handle = None
             self.busy = False
             self.current_phase = 'idle'
             logger.info('本次自动模式结束：闭环=%s轮 刷新=%s次 金币=%s处', cycles, refreshes, collected)
+            if profiling:
+                report = PERFORMANCE.finish()
+                if report:
+                    self.report_performance(report)
 
 
 if __name__ == '__main__':

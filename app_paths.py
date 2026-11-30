@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 APP_NAME = '卫戍协议倒转小工具'
-APP_VERSION = '0.3.0'
+APP_VERSION = '0.3.5'
 
 
 def data_dir():

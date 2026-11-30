@@ -9,7 +9,7 @@ from operator_targets import OperatorTarget
 
 
 def shop_empty():
-    return [(0.4, (400, 950))]
+    return [(0.4, (400, 950))]*3
 
 
 def shop_wuyou():
@@ -38,15 +38,19 @@ class ClosedLoopTests(unittest.TestCase):
         self.stop_after = 2
 
         def wait(seconds):
-            if seconds == 0.5 and self.h.collect_coins.call_count >= self.stop_after:
-                self.h.running.clear()
-                return False
             return True
 
         self.h.wait = Mock(side_effect=wait)
+        def say(text):
+            if text.startswith('闭环完成') and self.h.collect_coins.call_count >= self.stop_after:
+                self.h.running.clear()
+        self.h.say.side_effect = say
         self.error_patch = patch.object(app.logger, 'exception')
         self.errors = self.error_patch.start()
         self.addCleanup(self.error_patch.stop)
+        motion = patch('shop_recognition.name_motion', return_value=0.)
+        motion.start()
+        self.addCleanup(motion.stop)
 
     def run_loop(self, matches, limit=200, expect_error=False, free_score=.99):
         with patch.object(app, 'game_window', return_value=42), \

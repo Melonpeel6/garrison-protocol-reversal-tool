@@ -120,7 +120,7 @@ class MultipleOperatorFlowTests(unittest.TestCase):
             return False
 
         h.refresh = Mock(side_effect=refresh)
-        frames = ['both', 'confirm_a', 'only_b', 'confirm_b', 'empty']
+        frames = ['both', 'both', 'only_b', 'only_b', 'empty', 'empty', 'empty']
 
         def match(frame, template, region):
             if template is free:
@@ -141,6 +141,7 @@ class MultipleOperatorFlowTests(unittest.TestCase):
         with patch.object(app, 'game_window', return_value=42), \
                 patch.object(app, 'capture', side_effect=frames), \
                 patch.object(app, 'find', side_effect=match), \
+                patch('shop_recognition.name_motion', return_value=0.), \
                 patch.object(app, 'find_free', return_value=(.99, (1550, 630))), \
                 patch.object(app.logger, 'exception') as error:
             h.run(.85, .93, 200)

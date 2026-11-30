@@ -16,7 +16,7 @@ class RefreshRetryTests(unittest.TestCase):
         with patch.object(app, 'game_window', return_value=42), \
                 patch.object(app, 'capture', return_value=image), \
                 patch.object(app, 'shop_change', side_effect=[0, 0, 30]), \
-                patch.object(app, 'find', side_effect=[(.5, (400, 950)), (.98, (400, 950)), (.98, (400, 950))]), \
+                patch.object(app, 'find', side_effect=[(.5, (400, 950))]*4+[(.98, (400, 950))]*2), \
                 patch.object(app, 'find_free', return_value=(.99, (1550, 630))), \
                 patch.object(self.helper, 'wait', return_value=True), \
                 patch.object(self.helper, 'refresh', return_value=True) as refresh, \

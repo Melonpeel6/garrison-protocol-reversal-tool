@@ -63,9 +63,14 @@ class HelperTests(unittest.TestCase):
         self.helper.status = Mock()
         self.helper.say = Mock()
         self.helper.save_free_diagnostics = Mock()
+        self.helper.park_cursor = Mock(return_value=True)
+        motion = patch('shop_recognition.name_motion', return_value=0.)
+        motion.start()
+        self.addCleanup(motion.stop)
 
     def run_shop(self, matches, limit=2, wait=None):
         operators = [m for m in matches if m[1][1] >= 900] or [(.4, (400, 950))]
+        operators = [sample for match in operators for sample in ([match]*3 if match[0] < .86 else [match])]
         frees = [m for m in matches if m[1][1] < 900] or [(.99, (0, 0))]
         free_samples = iter(frees)
         with patch.object(app, 'game_window', return_value=42), \
@@ -139,14 +144,14 @@ class HelperTests(unittest.TestCase):
     def test_sale_selects_fixed_unit_before_x(self):
         before, bought, sold = self.trade_frames()
         actions = []
-        with patch.object(app, 'capture', side_effect=[bought, sold]), \
+        with patch.object(app, 'capture', side_effect=[bought, bought, sold, sold]), \
                 patch.object(self.helper, 'wait', return_value=True), \
                 patch.object(self.helper, 'click', side_effect=lambda *args: actions.append(('click', args)) or True), \
                 patch.object(self.helper, 'press_key', side_effect=lambda *args: actions.append(('key', args)) or True), \
                 patch.object(self.helper, 'save_trade_diagnostics'):
             self.assertTrue(self.helper.sell_after_purchase(42, before, (400, 950), 0.85))
         self.assertEqual(actions, [('click', (42, app.DEFAULT_SELL_POINT)), ('key', (42, 0x58, 'X'))])
-        self.assertIn('已确认位置恢复', self.helper.say.call_args.args[0])
+        self.assertIn('已确认干员离开', self.helper.say.call_args.args[0])
 
     def test_no_sale_when_purchase_did_not_change_card(self):
         before, _, _ = self.trade_frames()
@@ -175,7 +180,7 @@ class HelperTests(unittest.TestCase):
     def test_stop_after_select_does_not_send_x(self):
         before, bought, _ = self.trade_frames()
         with patch.object(app, 'capture', return_value=bought), \
-                patch.object(self.helper, 'wait', side_effect=[True, False]), \
+                patch.object(self.helper, 'wait', side_effect=[True, True, False]), \
                 patch.object(self.helper, 'click', return_value=True) as select, \
                 patch.object(self.helper, 'press_key') as key:
             self.assertFalse(self.helper.sell_after_purchase(42, before, (400, 950), 0.85))
@@ -234,7 +239,7 @@ class HelperTests(unittest.TestCase):
             with self.subTest(second=second):
                 self.helper.running.set()
                 buy, _ = self.run_shop([(0.99, (0, 0)), (0.98, (400, 950)),
-                                        (0.99, (0, 0)), (0.98, second)])
+                                        (0.99, (0, 0)), (0.98, second)], wait=[True, True, False])
                 buy.assert_not_called()
 
     def test_refresh_limit(self):

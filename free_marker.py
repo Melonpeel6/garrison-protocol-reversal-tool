@@ -5,6 +5,7 @@ import cv2
 import numpy as np
 
 from app_paths import resource_path
+from performance_stats import PERFORMANCE
 
 FREE_REGION = (1450, 595, 1650, 650)
 FREE_THRESHOLD = .90
@@ -38,10 +39,10 @@ def approved_user_word(shape, pixels):
     return best[1] if best[0] >= .80 else None
 
 
+@PERFORMANCE.measure('free_match')
 def find_free(image, user_template=None, region=FREE_REGION):
     x1, y1, x2, y2 = region
-    gray = cv2.cvtColor(np.asarray(image.convert('RGB')), cv2.COLOR_RGB2GRAY)
-    crop = gray[y1:y2, x1:x2]
+    crop = cv2.cvtColor(np.asarray(image.crop(region).convert('RGB')), cv2.COLOR_RGB2GRAY)
     patterns = [reference_word()]
     if isinstance(user_template, np.ndarray) and user_template.ndim == 2:
         word = approved_user_word(user_template.shape, user_template.astype(np.uint8).tobytes())

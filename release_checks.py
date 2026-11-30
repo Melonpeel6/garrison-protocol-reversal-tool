@@ -24,6 +24,69 @@ def run(report_path=None):
         root.update_idletasks()
         root.destroy()
         report['tkinter'] = 'OK'
+        from runtime_timing import TimingSettings
+        fastest = TimingSettings(.01, .01, .01)
+        if abs(fastest.action_delay(.5)-.005) > 1e-10 or TimingSettings.load(fastest.dump()) != fastest:
+            raise RuntimeError('Timing controls self-test failed')
+        try:
+            TimingSettings(drag_duration=0)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError('Zero drag duration must be rejected')
+        report['timing_controls'] = {'minimum_refresh_seconds': .01, 'minimum_drag_seconds': .01,
+                                    'minimum_action_wait_multiplier': .01, 'saved_roundtrip': True}
+        from shop_recognition import scan_shop
+        from types import SimpleNamespace
+        target = SimpleNamespace(key='offline_wu', name='乌有')
+        hits = iter([(target, .935, (400, 950)), (target, .89, (400, 950)), (target, .97, (402, 950))])
+        still = Image.new('RGB', (1680, 1004), 'gray')
+        decision = scan_shop(still, lambda *_: next(hits), lambda: still, lambda _: True, lambda: True, .93)
+        if decision.state != 'target' or decision.samples != 3:
+            raise RuntimeError('Temporal shop recognition recovery failed')
+        from performance_stats import PerformanceStats
+        performance = PerformanceStats()
+        performance.start()
+        performance.measure('offline')(lambda: None)()
+        if performance.finish()['stages']['offline']['count'] != 1:
+            raise RuntimeError('Performance collector failed')
+        report['temporal_shop_recognition'] = {'flicker_recovered': True, 'performance_collector': True}
+        from sale_verification import UnitSignature
+        empty = Image.new('RGB', (140, 180), (180, 170, 150))
+        occupied = empty.copy()
+        occupied.paste((20, 60, 30), (20, 25, 65, 75))
+        departed = empty.copy()
+        departed.paste((255, 255, 255), (90, 155, 115, 180))
+        signature = UnitSignature.build(empty, occupied, (90, 155))
+        if not signature.evaluate(occupied)['present'] or signature.evaluate(occupied)['gone'] or not signature.evaluate(departed)['gone']:
+            raise RuntimeError('Sale appearance/cursor self-test failed')
+        report['sale_confirmation'] = {'unit_features': True, 'cursor_ignored': True, 'still_present_rejected': True}
+        from runtime_timing import recommend_timing
+        if recommend_timing().dump() != dict(refresh_delay=.10, drag_duration=.11, action_wait_multiplier=.55):
+            raise RuntimeError('Candidate speed settings failed')
+        from diagnostic_writer import DiagnosticWriter
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix='garrison_diagnostic_check_') as directory:
+            folder = Path(directory)
+            assert folder.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
+            writer = DiagnosticWriter(folder)
+            writer.submit_latest('trade', [(folder/'check.png', empty)])
+            if not writer.flush(5) or Image.open(folder/'check.png').size != empty.size:
+                raise RuntimeError('Background diagnostics self-test failed')
+        report['tail_optimization'] = {'background_png': True, 'recommended_candidate': recommend_timing().dump(),
+                                     'game_limit_calibrated': False}
+        from minute_calibration import MinuteCalibration
+        now = [0.]
+        minute = MinuteCalibration(lambda: now[0], 'offline-device')
+        minute.start(TimingSettings())
+        for n in range(20):
+            minute.record_stage('capture', n, n+.07)
+            minute.record_stage('name_match', n+.07, n+.073)
+        now[0] = 60.
+        minute_result = minute.finish_if_due()
+        if not minute_result['complete'] or minute_result['measured_seconds'] != 60:
+            raise RuntimeError('Minute calibration failed')
+        report['minute_calibration'] = {'window_seconds': 60, 'verified': True}
         from free_marker import find_free, FREE_THRESHOLD
         free_image = Image.open(resource_path('resources/free_default.png')).convert('RGB')
         region = (0, 0, free_image.width, free_image.height)
@@ -35,6 +98,8 @@ def run(report_path=None):
         from purchase_policy import PurchasePolicy
         from types import SimpleNamespace
         policy = PurchasePolicy()
+        if not PurchasePolicy(enabled=False).allows(SimpleNamespace(is_wuyou=False)):
+            raise RuntimeError('Disabled OCR must bypass optional funds guard')
         optional = SimpleNamespace(is_wuyou=False)
         wuyou = SimpleNamespace(is_wuyou=True)
         for amount, allowed in [(19, False), (20, False), (39, False), (40, True), (25, True)]:
