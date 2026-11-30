@@ -1,7 +1,10 @@
 """Offline regression checks. All game capture and Windows input are mocked."""
 import ctypes
+import json
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import numpy as np
@@ -446,6 +449,18 @@ class RecognitionTests(unittest.TestCase):
             self.assertEqual(point, (x + 20, y + 10))
             blank = Image.new('RGB', app.SIZE)
             self.assertLess(app.find(blank, template, region)[0], 0.93)
+
+
+class SettingsCompatibilityTests(unittest.TestCase):
+    def test_free_region_is_loaded_and_invalid_values_fall_back(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'helper_settings.json'
+            path.write_text(json.dumps({'free_region': [1500, 615, 1660, 680]}), encoding='utf-8')
+            with patch.object(app, 'BASE', Path(folder)):
+                self.assertEqual(app.load_settings()['free_region'], (1500, 615, 1660, 680))
+            path.write_text(json.dumps({'free_region': [0, 0, 2000, 20]}), encoding='utf-8')
+            with patch.object(app, 'BASE', Path(folder)):
+                self.assertEqual(app.load_settings()['free_region'], app.FREE_REGION)
 
 
 if __name__ == '__main__':

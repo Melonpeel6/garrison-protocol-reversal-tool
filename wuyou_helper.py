@@ -14,7 +14,8 @@ from tkinter import messagebox
 from operator_targets import TargetLibrary
 from helper_ui import HelperUI
 from money_reader import MoneyReader, DEFAULT_MONEY_REGION
-from free_marker import find_free, FREE_REGION, FREE_THRESHOLD, FREE_CHECK_FRAMES
+from free_marker import (find_free, FREE_REGION, FREE_THRESHOLD, FREE_CHECK_FRAMES,
+                         FREE_VALIDATE_THRESHOLD)
 from purchase_policy import PurchasePolicy
 
 try:
@@ -38,6 +39,7 @@ user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
 user32.MapVirtualKeyW.restype = wintypes.UINT
@@ -87,6 +89,7 @@ COIN_SCAN_FRAMES = 5
 COIN_CONFIRM_FRAMES = 5
 COIN_ABSENT_FRAMES = 5
 SHOP_REGION = (165, 900, 1438, 1004)
+FREE_SELECTION_MARGIN = 24
 
 
 def load_settings():
@@ -110,11 +113,18 @@ def load_settings():
                 0 <= region[0] < region[2] <= SIZE[0] and 0 <= region[1] < region[3] <= SIZE[1]):
             region = DEFAULT_MONEY_REGION
         settings['money_region'] = tuple(region)
+        free_region = settings.get('free_region', FREE_REGION)
+        if not (isinstance(free_region, (list, tuple)) and len(free_region) == 4 and
+                all(isinstance(v, int) for v in free_region) and
+                0 <= free_region[0] < free_region[2] <= SIZE[0] and
+                0 <= free_region[1] < free_region[3] <= SIZE[1]):
+            free_region = FREE_REGION
+        settings['free_region'] = tuple(free_region)
         return settings
     except (OSError, ValueError, TypeError, AttributeError):
         return {'sell_point': DEFAULT_SELL_POINT, 'input_method': 'sendinput', 'auto_sell': True,
                 'coin_target': DEFAULT_COIN_TARGET, 'auto_collect': True,
-                'money_region': DEFAULT_MONEY_REGION,
+                'money_region': DEFAULT_MONEY_REGION, 'free_region': FREE_REGION,
                 'sell_point_confirmed': False, 'coin_target_confirmed': False}
 
 
@@ -135,6 +145,18 @@ def keyboard_event(key, up=False):
 def mouse_event(flags):
     event = INPUT(type=0)
     event.mi = MOUSEINPUT(dwFlags=flags)
+    send_input(event)
+
+
+def relative_mouse_move(dx, dy):
+    """Move by a client delta without absolute-coordinate renormalisation.
+
+    Games that capture the pointer may keep their own cursor and warp the OS
+    cursor after absolute moves.  Small relative moves keep both cursors in
+    the same coordinate space during a held drag.
+    """
+    event = INPUT(type=0)
+    event.mi = MOUSEINPUT(dx=round(dx), dy=round(dy), dwFlags=0x0001)
     send_input(event)
 
 
@@ -207,6 +229,36 @@ def geometry(handle):
     if abs(w / h - SIZE[0] / SIZE[1]) > 0.12:
         raise RuntimeError('游戏宽高比与截图差异过大，请恢复截图中的窗口比例。')
     return point.x, point.y, w, h
+
+
+def expand_region(region, margin, size=SIZE):
+    """Expand a normalized selection while keeping it inside the frame."""
+    x1, y1, x2, y2 = region
+    return (max(0, x1-margin), max(0, y1-margin),
+            min(size[0], x2+margin), min(size[1], y2+margin))
+
+
+def client_to_screen(handle, point):
+    """Map a 1680x1004 screenshot point to physical screen/client coordinates."""
+    x, y, w, h = geometry(handle)
+    cx = round(point[0] * w / SIZE[0])
+    cy = round(point[1] * h / SIZE[1])
+    return x + cx, y + cy, cx, cy
+
+
+def cursor_position():
+    """Return the current physical cursor position, or None if unavailable."""
+    point = wintypes.POINT()
+    if not user32.GetCursorPos(ctypes.byref(point)):
+        return None
+    return point.x, point.y
+
+
+def set_cursor_screen(x, y):
+    """Place the foreground cursor deterministically and return what Windows reports."""
+    if not user32.SetCursorPos(x, y):
+        raise RuntimeError('无法定位鼠标，已暂停。')
+    return cursor_position()
 
 
 def capture(handle):
@@ -288,6 +340,7 @@ class Helper:
         self.limit = tk.StringVar(value='200')
         settings = load_settings()
         self.money_region = settings['money_region']
+        self.free_region = settings.get('free_region', FREE_REGION)
         self.input_method = settings.get('input_method', 'sendinput')
         self.input_choice = tk.StringVar(value=('窗口消息（兼容）' if self.input_method == 'message'
                                                else '前台输入（推荐）'))
@@ -336,7 +389,8 @@ class Helper:
         settings = {'sell_point': self.sell_point, 'input_method': self.input_method,
                     'auto_sell': self.auto_sell.get(), 'coin_target': self.coin_target,
                     'auto_collect': self.auto_collect.get(), 'continuous': self.continuous.get(),
-                    'money_region': self.money_region, 'sell_point_confirmed': self.sell_point_confirmed,
+                    'money_region': self.money_region, 'free_region': self.free_region,
+                    'sell_point_confirmed': self.sell_point_confirmed,
                     'coin_target_confirmed': self.coin_target_confirmed}
         path = BASE / 'helper_settings.json'
         temporary = path.with_suffix('.tmp')
@@ -537,10 +591,16 @@ class Helper:
                                            SHOP_REGION[1] <= y1 < y2 <= SHOP_REGION[3]):
                 messagebox.showerror('区域不符', '请框选商店卡片底部的干员姓名，不包含头像、职业图标。', parent=top)
                 return
-            if (name == 'wuyou' and y1 < 880) or (name == 'free' and not (
-                    FREE_REGION[0] <= x1 < x2 <= FREE_REGION[2] and FREE_REGION[1] <= y1 < y2 <= FREE_REGION[3])):
-                messagebox.showerror('区域不符', '请框选商店底部“乌有”姓名，或右侧刷新按钮上方的“FREE”。', parent=top)
+            if name == 'wuyou' and y1 < 880:
+                messagebox.showerror('区域不符', '请框选商店底部的“乌有”姓名，不包含头像和职业图标。', parent=top)
                 return
+            if name == 'free':
+                # Validate content, not a hard-coded rectangle: the marker moves
+                # with the client's aspect ratio and game layout.
+                free_score, _ = find_free(shot, None, region)
+                if free_score < FREE_VALIDATE_THRESHOLD:
+                    messagebox.showerror('区域不符', '请完整框选刷新按钮上方的“FREE”文字。', parent=top)
+                    return
             if name == 'coin' and not (COIN_REGION[0] <= x1 < x2 <= COIN_REGION[2] and
                                        COIN_REGION[1] <= y1 < y2 <= COIN_REGION[3]):
                 messagebox.showerror('区域不符', '请框选战场最下方一排空格上的金币本体，避开闪光。', parent=top)
@@ -564,7 +624,13 @@ class Helper:
                 self.say(f'已记录目标“{saved.name}”。可在启用列同时勾选多个干员。')
                 return
             self.templates[name] = template
+            if name == 'free':
+                # Save the user's actual marker location and add a small margin
+                # so normal one- or two-pixel layout jitter still matches.
+                self.free_region = expand_region(region, FREE_SELECTION_MARGIN)
             cv2.imencode('.png', template)[1].tofile(BASE / (name + '.png'))
+            if name == 'free':
+                self.save_settings()
             cancel()
             self.status.set({'wuyou': '乌有姓名', 'free': '免费标记', 'coin': '金币模板'}[name] + '已记录。')
 
@@ -670,7 +736,8 @@ class Helper:
         for attempt in range(FREE_CHECK_FRAMES):
             if not self.running.is_set():
                 return None
-            score, point = find_free(frame, self.templates.get('free'))
+            score, point = find_free(frame, self.templates.get('free'),
+                                    getattr(self, 'free_region', FREE_REGION))
             scores.append(float(score))
             logger.info('FREE刷新前复核：frame=%s/%s score=%.4f threshold=%.2f point=%s',
                         attempt+1, FREE_CHECK_FRAMES, score, FREE_THRESHOLD, point)
@@ -689,9 +756,10 @@ class Helper:
     def save_free_diagnostics(self, frame, scores):
         folder = BASE/'diagnostics'
         folder.mkdir(exist_ok=True)
-        frame.crop(FREE_REGION).save(folder/'latest_free.png')
+        region = getattr(self, 'free_region', FREE_REGION)
+        frame.crop(region).save(folder/'latest_free.png')
         (folder/'latest_free.json').write_text(json.dumps({
-            'scores': scores, 'threshold': FREE_THRESHOLD, 'region': FREE_REGION,
+            'scores': scores, 'threshold': FREE_THRESHOLD, 'region': region,
             'time': time.strftime('%Y-%m-%d %H:%M:%S')}, ensure_ascii=False, indent=2), encoding='utf-8')
 
     def verify_refresh(self, handle, before, delay, save=False, max_attempts=3):
@@ -754,10 +822,8 @@ class Helper:
             return False
         if user32.GetForegroundWindow() != handle:
             raise RuntimeError('已暂停：游戏不在前台。')
-        x, y, w, h = geometry(handle)
-        cx, cy = round(point[0] * w / SIZE[0]), round(point[1] * h / SIZE[1])
-        if not user32.SetCursorPos(x + cx, y + cy):
-            raise RuntimeError('无法定位鼠标，已暂停。')
+        screen_x, screen_y, cx, cy = client_to_screen(handle, point)
+        set_cursor_screen(screen_x, screen_y)
         if not self.running.is_set() or user32.GetForegroundWindow() != handle:
             return False
         lparam = (cx & 0xFFFF) | ((cy & 0xFFFF) << 16)
@@ -789,7 +855,7 @@ class Helper:
         return True
 
     def drag(self, handle, start, end, duration=0.65):
-        """MAA-style down -> paced moves -> up, with an unconditional release."""
+        """Foreground drag using relative moves while the button is held."""
         if not self.running.is_set():
             return False
         if user32.GetForegroundWindow() != handle:
@@ -802,6 +868,7 @@ class Helper:
         x, y, w, h = original
         message_mode = self.input_method == 'message'
         last_client = [round(start[0]*w/SIZE[0]), round(start[1]*h/SIZE[1])]
+        last_screen = [x + last_client[0], y + last_client[1]]
 
         def move(point, held):
             if not self.running.is_set():
@@ -811,13 +878,24 @@ class Helper:
             if geometry(handle) != original:
                 raise RuntimeError('拖拽中游戏窗口位置或尺寸发生变化，已停止。')
             cx, cy = round(point[0]*w/SIZE[0]), round(point[1]*h/SIZE[1])
+            screen_x, screen_y = x + cx, y + cy
             if message_mode:
-                if not user32.SetCursorPos(x+cx, y+cy):
-                    raise RuntimeError('无法移动鼠标，已停止拖拽。')
+                set_cursor_screen(screen_x, screen_y)
                 window_message(handle, 0x0200, 1 if held else 0,
                                (cx & 0xFFFF) | ((cy & 0xFFFF) << 16), post=True)
+                last_screen[:] = [screen_x, screen_y]
+            elif held:
+                # The game may capture the pointer and keep a virtual cursor.
+                # Feed it relative deltas and track what Windows actually
+                # reports, instead of mixing absolute and relative input.
+                dx, dy = screen_x-last_screen[0], screen_y-last_screen[1]
+                if dx or dy:
+                    relative_mouse_move(dx, dy)
+                actual = cursor_position()
+                last_screen[:] = list(actual) if actual is not None else [screen_x, screen_y]
             else:
-                absolute_mouse_move(x+cx, y+cy)
+                set_cursor_screen(screen_x, screen_y)
+                last_screen[:] = [screen_x, screen_y]
             last_client[:] = [cx, cy]
             return True
 
@@ -846,6 +924,23 @@ class Helper:
                 if not move(point, True):
                     return False
             if not self.wait(0.12):
+                return False
+            # Correct any residual virtual-cursor drift with relative deltas
+            # only.  SetCursorPos here would fight a pointer-capturing game.
+            end_screen_x, end_screen_y, end_cx, end_cy = client_to_screen(handle, end)
+            last_client[:] = [end_cx, end_cy]
+            if not message_mode:
+                for _ in range(4):
+                    actual = cursor_position()
+                    if actual is None or actual == (end_screen_x, end_screen_y):
+                        break
+                    relative_mouse_move(end_screen_x-actual[0], end_screen_y-actual[1])
+                    if not self.wait(0.02):
+                        return False
+            actual = cursor_position()
+            logger.info('拖拽落点校验：base=%s client=%s expected_screen=%s actual=%s',
+                        end, (end_cx, end_cy), (end_screen_x, end_screen_y), actual)
+            if not self.wait(0.03):
                 return False
         finally:
             # Also release on F9, lost focus, a moved window or an input error.

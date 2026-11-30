@@ -6,9 +6,14 @@ import numpy as np
 
 from app_paths import resource_path
 
-FREE_REGION = (1450, 595, 1650, 650)
+# Normalized 1680x1004 client coordinates.  The word sits below the old
+# 650px cutoff on 16:9 clients after the screenshot is fitted to SIZE.
+FREE_REGION = (1400, 570, 1680, 690)
 FREE_THRESHOLD = .90
 FREE_CHECK_FRAMES = 8
+# A user selection is accepted only when the built-in FREE word is actually
+# found inside it; no hard-coded rectangular bounds are required.
+FREE_VALIDATE_THRESHOLD = .72
 
 
 @lru_cache(maxsize=1)

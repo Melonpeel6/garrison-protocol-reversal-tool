@@ -20,11 +20,27 @@ class CoinTests(unittest.TestCase):
         self.win.GetForegroundWindow.return_value = 42
         self.win.IsIconic.return_value = False
         self.win.GetSystemMetrics.side_effect = {76: 0, 77: 0, 78: 1920, 79: 1080}.__getitem__
+        self.cursor = [0, 0]
+
+        def set_cursor(x, y):
+            self.cursor[:] = [x, y]
+            return True
+
+        def get_cursor(pointer):
+            point = ctypes.cast(pointer, ctypes.POINTER(app.wintypes.POINT)).contents
+            point.x, point.y = self.cursor
+            return 1
+
+        self.win.SetCursorPos.side_effect = set_cursor
+        self.win.GetCursorPos.side_effect = get_cursor
         self.events = []
 
         def record(count, pointer, size):
             event = ctypes.cast(pointer, ctypes.POINTER(app.INPUT)).contents
             self.events.append((event.type, event.mi.dwFlags, event.mi.dx, event.mi.dy))
+            if event.mi.dwFlags == 0x0001:
+                self.cursor[0] += event.mi.dx
+                self.cursor[1] += event.mi.dy
             return 1
 
         self.win.SendInput.side_effect = record
@@ -48,14 +64,27 @@ class CoinTests(unittest.TestCase):
                 patch.object(self.h, 'wait', return_value=True) as wait:
             self.assertTrue(self.h.drag(42, (1050, 565), (745, 475)))
         flags = [event[1] for event in self.events]
-        self.assertEqual(flags[0], 0xC001)
-        self.assertEqual(flags[1], 2)
+        self.assertEqual(flags[0], 2)
         self.assertEqual(flags[-1], 4)
-        self.assertEqual(flags[2:-1], [0xC001]*26)
-        self.assertEqual(self.events[-2][2:], (round(845*65535/1919), round(525*65535/1079)))
+        self.assertTrue(all(flag == 0x0001 for flag in flags[1:-1]))
+        self.assertGreaterEqual(len(flags[1:-1]), 26)
+        self.assertEqual(self.cursor, [845, 525])
         intervals = [c.args[0] for c in wait.call_args_list]
         self.assertGreater(len(intervals), 20)
         self.assertGreater(intervals[-2], 0)
+
+
+    def test_client_to_screen_round_trip_preserves_2560x1440_target(self):
+        with patch.object(app, 'geometry', return_value=(0, 0, 2560, 1440)):
+            self.assertEqual(app.client_to_screen(42, (1129, 504)),
+                             (1720, 723, 1720, 723))
+
+    def test_drag_finishes_at_the_exact_screen_endpoint_before_mouse_up(self):
+        with patch.object(app, 'geometry', return_value=(0, 0, 2560, 1440)), \
+                patch.object(self.h, 'wait', return_value=True):
+            self.assertTrue(self.h.drag(42, (1046, 571), (1129, 504)))
+        self.assertEqual(self.cursor, [1720, 723])
+        self.assertEqual(self.events[-1][1], 4)
 
     def test_drag_stop_while_held_releases_button(self):
         def wait(seconds):

@@ -55,6 +55,26 @@ class FreeMarkerVisionTests(unittest.TestCase):
         self.assertLess(score, vision.FREE_THRESHOLD)
 
 
+    def test_default_region_accepts_marker_at_the_real_16_9_position(self):
+        fixture = Image.open(Path(__file__).parent/'tests/fixtures/free_with_button.png').convert('RGB')
+        image = Image.new('RGB', app.SIZE, 'black')
+        image.paste(fixture.crop((40, 0, 200, 60)), (1500, 615))
+        score, _ = vision.find_free(image, region=vision.FREE_REGION)
+        old_score, _ = vision.find_free(image, region=(1450, 595, 1650, 650))
+        self.assertGreater(score, vision.FREE_THRESHOLD)
+        self.assertLess(old_score, vision.FREE_THRESHOLD)
+
+    def test_user_free_selection_is_not_limited_to_the_old_rectangle(self):
+        fixture = Image.open(Path(__file__).parent/'tests/fixtures/free_with_button.png').convert('RGB')
+        image = Image.new('RGB', app.SIZE, 'black')
+        selection = (1500, 615, 1660, 680)
+        image.paste(fixture.crop((40, 0, 200, 65)), (selection[0], selection[1]))
+        score, _ = vision.find_free(image, None, selection)
+        self.assertGreater(score, vision.FREE_VALIDATE_THRESHOLD)
+        expanded = app.expand_region(selection, app.FREE_SELECTION_MARGIN)
+        self.assertEqual(expanded, (1476, 591, 1680, 704))
+
+
 class FreeGuardTests(unittest.TestCase):
     setUp = test_wuyou_helper.HelperTests.setUp
 
@@ -153,6 +173,15 @@ class FreeGuardTests(unittest.TestCase):
             self.assertTrue(self.helper.verify_refresh(42, before, .85))
         retry.assert_not_called()
         self.assertEqual(self.helper.refresh_attempts, 1)
+
+
+    def test_ensure_free_uses_the_saved_user_region(self):
+        image = Image.new('RGB', app.SIZE, 'black')
+        self.helper.free_region = (1510, 610, 1660, 680)
+        with patch.object(app, 'find_free', return_value=(.99, (1560, 640))) as find:
+            self.assertIs(self.helper.ensure_free(42, image), image)
+        find.assert_called_once_with(image, self.helper.templates.get('free'),
+                                     (1510, 610, 1660, 680))
 
 
 if __name__ == '__main__':
