@@ -45,7 +45,7 @@ class PurchasePolicy:
             self.restricted = False
 
     def allows(self, target):
-        return not self.enabled or target.is_wuyou or (self.valid and not self.restricted)
+        return not self.enabled or getattr(target, 'replenishes_funds', target.is_wuyou) or (self.valid and not self.restricted)
 
     @property
     def mode(self):
@@ -57,8 +57,8 @@ class PurchasePolicy:
     def caption(self):
         if not self.enabled:
             return '余额OCR已关闭：资金保护暂停\n按已启用目标购买；遮挡金币需开启OCR验证。'
-        first = {'unknown': '余额未确认：暂只购买乌有',
+        first = {'unknown': '余额未确认：暂只购买乌有、诗怀雅',
                  'disabled': '余额OCR已关闭：资金保护暂停，按目标名单购买',
-                 'restricted': '资金保护中：仅购买乌有',
+                 'restricted': '资金保护中：仅购买乌有、诗怀雅',
                  'normal': '正常购买已启用目标'}[self.mode]
         return first+f'\n低于{self.low_balance}限制其他购买，达到{self.resume_balance}恢复。'

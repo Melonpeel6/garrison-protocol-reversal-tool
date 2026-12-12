@@ -99,6 +99,8 @@ COIN_CONFIRM_FRAMES = 5
 COIN_ABSENT_FRAMES = 5
 COIN_RESULT_FRAMES = 12
 SHOP_REGION = (165, 900, 1438, 1004)
+OPERATOR_CONTEXT_REGION = (SHOP_REGION[0], 875, SHOP_REGION[2], SHOP_REGION[3])
+SHOP_NAME_CENTER_Y = 946
 
 
 def load_settings():
@@ -254,6 +256,27 @@ def find(image, template, region):
         raise RuntimeError('模板太大，请重新框选文字。')
     score, point = cv2.minMaxLoc(cv2.matchTemplate(crop, template, cv2.TM_CCOEFF_NORMED))[1::2]
     return score, (x1 + point[0] + tw / 2, y1 + point[1] + th / 2)
+
+
+@PERFORMANCE.measure('name_match')
+def find_operator_context(image, template, name_anchor_y, threshold):
+    """Combine an extended crop with evidence from its aligned name rows."""
+    x1, y1, x2, y2 = OPERATOR_CONTEXT_REGION
+    crop = gray(image.crop(OPERATOR_CONTEXT_REGION))
+    height, width = template.shape
+    if height > crop.shape[0] or width > crop.shape[1]:
+        raise RuntimeError('模板太大，请重新框选干员姓名。')
+    top, bottom = max(0, name_anchor_y-12), min(height, name_anchor_y+12)
+    name = template[top:bottom]
+    if float(name.std()) < 12:
+        return -1., (0., 0.)
+    full = cv2.matchTemplate(crop, template, cv2.TM_CCOEFF_NORMED)
+    rows = full.shape[0]
+    names = cv2.matchTemplate(crop[top:rows-1+bottom], name, cv2.TM_CCOEFF_NORMED)
+    # A shared trait/role line must not carry an unrelated operator past threshold.
+    combined = np.where(names >= max(.78, threshold-.04), .70*names+.30*full, np.minimum(names, full))
+    _, score, _, (x, y) = cv2.minMaxLoc(combined)
+    return score, (x1+x+width/2, y1+y+name_anchor_y)
 
 
 @PERFORMANCE.measure('coin_match')
@@ -564,7 +587,7 @@ class Helper:
     def apply_funds_settings(self):
         if self.can_configure() and self.sync_funds_settings(save=True):
             policy = self.get_purchase_policy()
-            self.say(f'资金保护已保存：低于{policy.low_balance}仅买乌有，达到{policy.resume_balance}恢复其他购买。')
+            self.say(f'资金保护已保存：低于{policy.low_balance}仅买乌有、诗怀雅，达到{policy.resume_balance}恢复其他购买。')
 
     def apply_balance_ocr(self):
         if not self.can_configure():
@@ -694,7 +717,10 @@ class Helper:
             if not policy.allows(target):
                 logger.info('资金保护跳过：name=%s balance=%s mode=%s', target.name, policy.balance, policy.mode)
                 continue
-            score, point = find(image, target.template, SHOP_REGION)
+            if target.name_anchor_y is None:
+                score, point = find(image, target.template, SHOP_REGION)
+            else:
+                score, point = find_operator_context(image, target.template, target.name_anchor_y, threshold)
             logger.info('目标识别：name=%s score=%.4f point=%s', target.name, score, point)
             matches.append((target, score, point))
         if not matches:
@@ -854,9 +880,10 @@ class Helper:
                 cancel()
                 self.say('金币余额区域已保存。可在运行面板单独读取一次验证。')
                 return
-            if name in ('operator', 'item_shop') and not (SHOP_REGION[0] <= x1 < x2 <= SHOP_REGION[2] and
-                                           SHOP_REGION[1] <= y1 < y2 <= SHOP_REGION[3]):
-                messagebox.showerror('区域不符', '请框选商店卡片底部的干员姓名，不包含头像、职业图标。', parent=top)
+            bounds = OPERATOR_CONTEXT_REGION if name == 'operator' else SHOP_REGION
+            if name in ('operator', 'item_shop') and not (bounds[0] <= x1 < x2 <= bounds[2] and
+                                           bounds[1] <= y1 < y2 <= bounds[3]):
+                messagebox.showerror('区域不符', '请框选卡片底部的名称。干员可带姓名上方一小行文字，请避开头像与动画边框。', parent=top)
                 return
             if (name == 'wuyou' and y1 < 880) or (name == 'free' and not (
                     FREE_REGION[0] <= x1 < x2 <= FREE_REGION[2] and FREE_REGION[1] <= y1 < y2 <= FREE_REGION[3])):
@@ -885,11 +912,16 @@ class Helper:
                 self.say('已保存道具'+('商店名称' if name == 'item_shop' else '栏位图标')+'模板。')
                 return
             if name == 'operator':
+                anchor = SHOP_NAME_CENTER_Y-y1 if y1 < 928 else None
+                if anchor is not None and (y2 < SHOP_NAME_CENTER_Y+6 or
+                        float(template[anchor-10:anchor+7].std()) < 12):
+                    messagebox.showerror('请包含完整姓名', '框选上方文字时，下缘仍要覆盖完整姓名。', parent=top)
+                    return
                 try:
                     if target['key']:
-                        saved = self.target_library.replace(target['key'], template)
+                        saved = self.target_library.replace(target['key'], template, name_anchor_y=anchor)
                     else:
-                        saved = self.target_library.add(target['name'], template)
+                        saved = self.target_library.add(target['name'], template, name_anchor_y=anchor)
                 except (OSError, ValueError) as error:
                     messagebox.showerror('无法保存目标', str(error), parent=top)
                     return
@@ -1708,7 +1740,7 @@ class Helper:
                     target, again, point2 = decision.target, decision.score, decision.point
                     self.current_target_name = target.name
                     confirm = image
-                    if not target.is_wuyou:
+                    if not target.replenishes_funds:
                         # Refresh the amount from this exact confirmation frame, before clicking.
                         amount = self.read_balance(confirm, force=True)
                         if amount is None or not self.get_purchase_policy().allows(target):

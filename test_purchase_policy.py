@@ -25,6 +25,13 @@ class PurchasePolicyTests(unittest.TestCase):
         self.assertTrue(self.policy.allows(self.wuyou))
         self.assertFalse(self.policy.allows(self.other))
 
+    def test_swire_is_eligible_during_funds_protection(self):
+        swire = OperatorTarget('swire', '诗怀雅', 'swire.png')
+        self.assertTrue(self.policy.allows(swire))
+        self.policy.observe(15, .99)
+        self.assertTrue(self.policy.allows(swire))
+        self.assertFalse(self.policy.allows(self.other))
+
     def test_below_twenty_locks_until_forty(self):
         for amount, allowed in [(60, True), (19, False), (20, False), (39, False), (40, True), (25, True)]:
             with self.subTest(amount=amount):

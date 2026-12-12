@@ -250,7 +250,7 @@ class HelperUI:
         self.preview_name.pack(anchor='w', padx=18, pady=(0, 12))
         self.preview_image = self.label(preview, '这里显示框选的姓名图像', 10, MUTED)
         self.preview_image.pack(anchor='center', padx=18, pady=18)
-        self.label(preview, '只框选卡片底部的姓名。\n避开职业图标、鼠标指针和动画边框。\n\n显示名称用于区分记录；\n识别以姓名图像为准。',
+        self.label(preview, '框住卡片底部的完整姓名。\n可带上方一小行文字，避开头像、指针和动画边框。\n\n例如将诗怀雅与姓名上方文字一并框选。',
                    10, MUTED, justify='left', wraplength=225).pack(anchor='w', padx=18, pady=18)
         table_panel = self.panel(content)
         table_panel.pack(side='left', fill='both', expand=True)

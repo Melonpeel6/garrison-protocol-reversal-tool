@@ -45,6 +45,15 @@ class TargetLibraryTests(unittest.TestCase):
         self.assertTrue((self.base/a.filename).exists())
         self.assertNotIn('别名', a.filename)
 
+    def test_extended_anchor_survives_reload_and_is_removed_on_name_only_recrop(self):
+        library = TargetLibrary(self.base)
+        pattern = np.random.default_rng(1).integers(0, 255, (60, 52), dtype=np.uint8)
+        target = library.add('诗怀雅', pattern, name_anchor_y=45)
+        reloaded = TargetLibrary(self.base)
+        self.assertEqual(reloaded.enabled()[0].name_anchor_y, 45)
+        reloaded.replace(target.key, self.pattern)
+        self.assertIsNone(TargetLibrary(self.base).enabled()[0].name_anchor_y)
+
     def test_replacing_or_removing_target_keeps_prior_image_files(self):
         library = TargetLibrary(self.base)
         a = library.add('目标甲', self.pattern)
@@ -87,6 +96,34 @@ class TargetLibraryTests(unittest.TestCase):
         reloaded = TargetLibrary(self.base)
         self.assertEqual(reloaded.targets[0].name, '目标甲')
         self.assertIsNone(reloaded.targets[0].template)
+
+
+class ContextRecognitionTests(unittest.TestCase):
+    def test_context_disambiguates_similar_name_rows_and_keeps_click_anchored(self):
+        rng = np.random.default_rng(31)
+        pattern = rng.integers(20, 230, (62, 56), dtype=np.uint8)
+        frame = Image.new('RGB', app.SIZE, (100, 100, 100))
+        decoy = rng.integers(20, 230, pattern.shape, dtype=np.uint8)
+        decoy[34:] = pattern[34:]
+        frame.paste(Image.fromarray(decoy), (400, 900))
+        frame.paste(Image.fromarray(pattern), (800, 900))
+        h = app.Helper.__new__(app.Helper)
+        target = OperatorTarget('swire', '诗怀雅', 'swire.png', template=pattern, name_anchor_y=46)
+        h.active_targets = [target]
+        match, score, point = h.find_operator(frame, .93)
+        self.assertIs(match, target)
+        self.assertGreaterEqual(score, .99)
+        self.assertEqual(point, (828, 946))
+
+    def test_matching_context_without_name_cannot_trigger_purchase(self):
+        rng = np.random.default_rng(32)
+        pattern = rng.integers(20, 230, (80, 56), dtype=np.uint8)
+        frame = Image.new('RGB', app.SIZE, (100, 100, 100))
+        decoy = pattern.copy()
+        decoy[56:] = rng.integers(20, 230, (24, 56), dtype=np.uint8)
+        frame.paste(Image.fromarray(decoy), (800, 878))
+        score, _ = app.find_operator_context(frame, pattern, 68, .93)
+        self.assertLess(score, .93)
 
 
 class MultipleOperatorFlowTests(unittest.TestCase):
