@@ -1,10 +1,12 @@
 """A native, resizable desktop interface. Game actions remain in the controller."""
 import time
+from dataclasses import replace
 import tkinter as tk
-from tkinter import ttk
+from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageTk
 
 from app_paths import APP_NAME, APP_VERSION
+from emulator_controller import EmulatorSettings
 
 BG = '#101821'
 PANEL = '#18232B'
@@ -158,8 +160,8 @@ class HelperUI:
         track.pack(fill='x', pady=(0, 18))
         self.steps = {}
         for index, (key, title, subtitle) in enumerate([
-                ('refresh', '刷新商店', 'D 键 / 免费标记'), ('search', '检索目标', '匹配已启用的姓名'),
-                ('buy', '双击买入', '逐张处理目标卡片'), ('sell', '选中卖出', '固定位置 / X 键'),
+                ('refresh', '刷新商店', '确认免费后刷新'), ('search', '检索目标', '匹配已启用的姓名'),
+                ('buy', '买入目标', '逐张处理目标卡片'), ('sell', '选中卖出', '固定位置 / 售出键'),
                 ('collect', '拖拽收取', '金币拖到指定干员')]):
             track.columnconfigure(index, weight=1, uniform='stages')
             cell = self.panel(track)
@@ -305,7 +307,7 @@ class HelperUI:
         self.label(left, '点位按游戏客户区比例换算，移动窗口后仍可使用。', 9, MUTED,
                    wraplength=440, justify='left').pack(anchor='w', padx=18, pady=(10, 18))
         self.label(right, '运行方式', 13, bold=True).pack(anchor='w', padx=18, pady=(16, 12))
-        for label, variable in [('连续循环', self.h.continuous), ('买入后自动选中并按 X 卖出', self.h.auto_sell),
+        for label, variable in [('连续循环', self.h.continuous), ('买入后自动选中并卖出', self.h.auto_sell),
                                 ('卖出后自动拖拽收金币', self.h.auto_collect)]:
             control = tk.Checkbutton(right, text=label, variable=variable, bg=PANEL, fg=TEXT,
                                      activebackground=PANEL, activeforeground=TEXT, selectcolor=DEEP,
@@ -380,9 +382,93 @@ class HelperUI:
                    wraplength=420, justify='left').pack(anchor='w', padx=18, pady=(0, 16))
         tools = tk.Frame(page, bg=BG)
         tools.pack(fill='x', pady=(16, 0))
-        self.button(tools, '仅测试一次 D 刷新', self.h.test_refresh, edit=True).pack(side='left', padx=(0, 12))
+        self.button(tools, '仅测试一次刷新', self.h.test_refresh, edit=True).pack(side='left', padx=(0, 12))
         self.button(tools, '仅收金币', self.h.start_coin_task, edit=True).pack(side='left', padx=(0, 12))
         self.label(tools, '点击后 5 秒内切回游戏。', 10, MUTED).pack(side='left')
+        emulator = tk.Frame(page, bg=BG)
+        emulator.pack(fill='x', pady=(10, 0))
+        self.button(emulator, '模拟器连接', self._emulator_settings, edit=True).pack(side='left', padx=(0, 12))
+        self.button(emulator, '测试模拟器截图', lambda: self.h.calibrate_emulator('emulator_preview'),
+                    edit=True).pack(side='left', padx=(0, 12))
+        self.button(emulator, '标记模拟器刷新按钮', lambda: self.h.calibrate_emulator('emulator_refresh'),
+                    edit=True).pack(side='left')
+        self.emulator_status = self.label(page, '', 9, MUTED, bg=BG)
+        self.emulator_status.pack(anchor='w', pady=(8, 8))
+
+    def _emulator_settings(self):
+        if not self.h.can_configure():
+            return
+        previous = self.h.emulator
+        window = tk.Toplevel(self.root)
+        window.title('模拟器连接')
+        window.configure(bg=PANEL, padx=20, pady=16)
+        window.transient(self.root)
+        window.columnconfigure(0, weight=1)
+        enabled = tk.BooleanVar(window, value=previous.enabled)
+        adb = tk.StringVar(window, value=previous.adb_path)
+        serial = tk.StringVar(window, value=previous.serial)
+        title = tk.StringVar(window, value=previous.title)
+        sell = tk.StringVar(window, value=previous.sell_key)
+        taps = tk.StringVar(window, value=str(previous.buy_taps))
+        def choose_adb():
+            path = filedialog.askopenfilename(parent=window, title='选择模拟器自带的 adb.exe',
+                                              filetypes=[('应用程序', '*.exe')])
+            if path:
+                adb.set(path)
+
+        def bind_window():
+            window.withdraw()
+            self.h.status.set('3 秒内切到模拟器窗口，再返回保存连接。')
+            def finish():
+                if not window.winfo_exists():
+                    return
+                active_title = self.h.read_foreground_title()
+                window.deiconify()
+                window.lift()
+                if active_title and APP_NAME not in active_title and active_title != '模拟器连接':
+                    title.set(active_title)
+                else:
+                    messagebox.showerror('绑定失败', '请切到要绑定的模拟器窗口，再试一次。', parent=window)
+            self.root.after(3000, finish)
+
+        def save():
+            if not self.h.can_configure():
+                return
+            current = EmulatorSettings(enabled.get(), adb.get().strip(), serial.get().strip(),
+                                       title.get().strip(), previous.refresh_point, sell.get().strip().upper(), int(taps.get()))
+            if (current.title, current.serial) != (previous.title, previous.serial):
+                current = replace(current, refresh_point=None)
+            try:
+                current.validate()
+                self.h.emulator = current
+                self.h.save_settings()
+            except (OSError, ValueError) as error:
+                self.h.emulator = previous
+                messagebox.showerror('无法保存连接', str(error), parent=window)
+                return
+            window.destroy()
+            self.h.say('已保存模拟器设置。请先测试截图，再标记刷新按钮。' if current.enabled else '已切换到 PC 客户端。')
+
+        tk.Checkbutton(window, text='启用安卓模拟器', variable=enabled, bg=PANEL, fg=TEXT,
+                       activebackground=PANEL, activeforeground=TEXT, selectcolor=DEEP,
+                       font=(FONT, 11)).grid(row=0, column=0, columnspan=2, sticky='w')
+        fields = [('ADB 程序（可留空从 PATH 查找）', adb, '浏览', choose_adb),
+                  ('本机 ADB 地址或序列号（仅一台时可留空）', serial, None, None),
+                  ('模拟器窗口标题', title, '绑定前台窗口', bind_window),
+                  ('售出快捷键（填已在模拟器中测试的键）', sell, None, None)]
+        for index, (label, variable, button, action) in enumerate(fields):
+            row = index*2+1
+            self.label(window, label, 10, MUTED).grid(row=row, column=0, columnspan=2, sticky='w', pady=(8, 3))
+            tk.Entry(window, textvariable=variable, width=42, bg=DEEP, fg=TEXT,
+                     insertbackground=GOLD, font=(FONT, 10)).grid(row=row+1, column=0, sticky='ew', ipady=4)
+            if button:
+                self.button(window, button, action).grid(row=row+1, column=1, sticky='ew', padx=(8, 0))
+        self.label(window, '购买时点击次数', 10, MUTED).grid(row=9, column=0, sticky='w', pady=(8, 3))
+        ttk.Combobox(window, textvariable=taps, values=('1', '2'), state='readonly', width=6).grid(row=10, column=0, sticky='w')
+        self.label(window, '先在模拟器开启 ADB。售出键要对应整备区，建议手动试一次。', 9, MUTED,
+                   wraplength=420, justify='left').grid(row=11, column=0, columnspan=2, sticky='w', pady=(10, 10))
+        self.button(window, '保存连接', save, primary=True).grid(row=12, column=0, sticky='w')
+        window.bind('<Escape>', lambda _: window.destroy())
 
     def refresh_targets(self, selected=None):
         self.table.delete(*self.table.get_children())
@@ -477,6 +563,9 @@ class HelperUI:
         eligible = [t.name for t in self.h.target_library.enabled() if policy.allows(t)]
         self.target_summary.configure(text='、'.join(eligible) if eligible else '当前资金状态下暂无可购买目标')
         self.calibration_label.configure(text=self.h.calibration_caption())
+        emulator = self.h.emulator
+        state = '已标记刷新按钮' if emulator.refresh_point else '待标记刷新按钮'
+        self.emulator_status.configure(text=f'模拟器模式 · {state}' if emulator.enabled else '当前使用 PC 客户端')
         measuring = self.h.minute_calibration.progress()[0] == 'measuring'
         self.measure_button.configure(state='disabled' if preview or measuring else 'normal')
         self.root.after(200, self._tick)

@@ -63,6 +63,9 @@ class ItemAutomation:
                 raise ValueError(f'请先框选{target.name}的商店名称，或关闭该道具的购买。')
             if target.kind == 'equipment' and self.settings.destroy_mode == 'drag' and self.settings.discard_point is None:
                 raise ValueError('请先设置右下角销毁位置，或改为选中后按 X。')
+            emulator = getattr(self.h, 'emulator', None)
+            if target.kind == 'equipment' and emulator and emulator.enabled and self.settings.destroy_mode != 'drag':
+                raise ValueError('模拟器清理装备请使用“拖到右下角”，并先标记销毁点。')
 
     def wait_action(self, seconds):
         return getattr(self.h, 'wait_action', self.h.wait)(seconds)

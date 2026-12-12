@@ -24,6 +24,13 @@ def run(report_path=None):
         root.update_idletasks()
         root.destroy()
         report['tkinter'] = 'OK'
+        from emulator_controller import EmulatorSettings, select_serial
+        if select_serial('usb-phone\tdevice\nemulator-5554\tdevice') != 'emulator-5554':
+            raise RuntimeError('Emulator selection self-test failed')
+        example = EmulatorSettings.load({'enabled': True, 'title': 'Emulator', 'refresh_point': [1500, 625]}, (1680, 1004))
+        if not example.enabled or example.refresh_point != (1500, 625):
+            raise RuntimeError('Emulator profile self-test failed')
+        report['emulator'] = {'offline_target_selection': True, 'real_device_used': False}
         from runtime_timing import TimingSettings
         fastest = TimingSettings(.01, .01, .01)
         if abs(fastest.action_delay(.5)-.005) > 1e-10 or TimingSettings.load(fastest.dump()) != fastest:

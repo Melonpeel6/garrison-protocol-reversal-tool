@@ -8,6 +8,7 @@ import threading
 import time
 import math
 from collections import deque
+from dataclasses import asdict, replace
 from pathlib import Path
 from app_paths import data_dir, resource_path, APP_NAME, APP_VERSION, init_frozen_runtime
 init_frozen_runtime()
@@ -28,6 +29,7 @@ from performance_stats import PERFORMANCE
 from sale_verification import UnitSignature
 from diagnostic_writer import DiagnosticWriter, write_diagnostics
 from minute_calibration import MinuteCalibration, measured_action
+from emulator_controller import AdbEmulator, EmulatorSettings
 
 try:
     import cv2
@@ -46,6 +48,7 @@ except Exception:
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
 user32.FindWindowW.restype = wintypes.HWND
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 user32.IsIconic.argtypes = [wintypes.HWND]
@@ -222,6 +225,18 @@ def game_window():
     return handle
 
 
+def game_is_foreground(handle):
+    window = handle.window if isinstance(handle, AdbEmulator) else handle
+    return user32.GetForegroundWindow() == window and not user32.IsIconic(window)
+
+
+def foreground_window_title():
+    title = ctypes.create_unicode_buffer(512)
+    if not user32.GetWindowTextW(user32.GetForegroundWindow(), title, len(title)):
+        return ''
+    return title.value
+
+
 def geometry(handle):
     rect = wintypes.RECT()
     point = wintypes.POINT(0, 0)
@@ -239,8 +254,10 @@ def geometry(handle):
 
 @PERFORMANCE.measure('capture')
 def capture(handle):
-    if user32.GetForegroundWindow() != handle:
+    if not game_is_foreground(handle):
         raise RuntimeError('已暂停：游戏不在前台。切回游戏后按 F8 继续。')
+    if isinstance(handle, AdbEmulator):
+        return handle.capture()
     x, y, w, h = geometry(handle)
     image = ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True)
     return image.resize(SIZE)
@@ -346,6 +363,7 @@ class Helper:
         self.threshold = tk.StringVar(value='0.93')
         self.limit = tk.StringVar(value='200')
         settings = load_settings()
+        self.emulator = EmulatorSettings.load(settings.get('emulator'), SIZE)
         self.balance_ocr_enabled = tk.BooleanVar(value=settings.get('balance_ocr_enabled', True) is not False)
         self.continue_on_coin_uncertainty = tk.BooleanVar(value=settings.get('continue_on_coin_uncertainty') is True)
         self.skip_uncertain_coins = self.continue_on_coin_uncertainty.get()
@@ -421,6 +439,7 @@ class Helper:
         settings.update(getattr(self, 'timing', TimingSettings()).dump())
         settings['balance_ocr_enabled'] = self.get_purchase_policy().enabled
         settings['free_region'] = getattr(self, 'free_region', FREE_REGION)
+        settings['emulator'] = asdict(getattr(self, 'emulator', EmulatorSettings()))
         settings['continue_on_coin_uncertainty'] = getattr(self, 'skip_uncertain_coins', False)
         path = BASE / 'helper_settings.json'
         temporary = path.with_suffix('.tmp')
@@ -618,12 +637,44 @@ class Helper:
         controller = getattr(self, 'item_automation', None)
         return (0, 0) if controller is None else controller.process_inventory(handle)
 
+    def get_game_target(self):
+        settings = getattr(self, 'emulator', EmulatorSettings())
+        if not settings.enabled:
+            return game_window()
+        window = user32.FindWindowW(None, settings.title)
+        if not window or not game_is_foreground(window):
+            raise RuntimeError('请切回已绑定的模拟器窗口。标题变化后可重新绑定。')
+        controller = AdbEmulator(settings, window, SIZE)
+        controller.connect()
+        return controller
+
+    read_foreground_title = staticmethod(foreground_window_title)
+
+    def emulator_requirements(self, sell=False, refresh=True):
+        settings = getattr(self, 'emulator', EmulatorSettings())
+        if not settings.enabled:
+            return True
+        if refresh and settings.refresh_point is None:
+            self.status.set('请在“点位与设置”标记模拟器的黄色刷新按钮。')
+            return False
+        if sell and not settings.sell_key:
+            self.status.set('请在“模拟器连接”填写已在模拟器中测试过的售出键。')
+            return False
+        return True
+
+    def calibrate_emulator(self, task):
+        if not self.can_configure():
+            return
+        if not self.emulator.enabled:
+            self.status.set('请先在“模拟器连接”启用模拟器模式。')
+            return
+        self.calibrate(task)
+
     def start_item_task(self):
         if not self.can_configure():
             return
         if not self.sync_timing_settings(save=True):
             return
-        from dataclasses import replace
         self.sync_item_settings(save=False)
         self.input_method = 'message' if self.input_choice.get().startswith('窗口消息') else 'sendinput'
         controller = ItemAutomation(self, self.item_library, replace(self.inventory_settings, enabled=True), capture, find, patch_change)
@@ -641,7 +692,7 @@ class Helper:
         try:
             if not self.wait(2):
                 return
-            handle = game_window()
+            handle = self.get_game_target()
             self.active_handle = handle
             result = controller.process_inventory(handle)
             if result is not None:
@@ -758,7 +809,7 @@ class Helper:
 
     def hotkeys(self):
         if self.running.is_set() and self.active_handle is not None:
-            if user32.GetForegroundWindow() != self.active_handle or user32.IsIconic(self.active_handle):
+            if not game_is_foreground(self.active_handle):
                 self.stop()
                 self.status.set('已暂停：游戏不在前台。切回游戏后按 F8 继续。')
         for key, callback in ((0x77, self.toggle), (0x78, self.stop)):
@@ -829,7 +880,8 @@ class Helper:
 
     def select(self, name, target=None):
         try:
-            shot = capture(game_window())
+            handle = self.get_game_target()
+            shot = capture(handle)
         except Exception as error:
             self.root.deiconify()
             messagebox.showerror('截图失败', str(error))
@@ -841,8 +893,13 @@ class Helper:
                   'money': '框选右下角金币余额数字，不包含图标',
                   'item_shop': '框选商店道具名称', 'item_icon': '框选道具栏内图标',
                   'inventory_region': '框选整排道具栏区域', 'discard': '点击右下角销毁位置',
+                  'emulator_refresh': '点击黄色“刷新”按钮中心',
+                  'emulator_preview': '查看模拟器截图，按 Esc 关闭',
                   'inventory_slots': '逐个点击道具栏格中心，按 Enter 保存'}
-        top.title('在静态截图上' + titles[name] + '；Esc取消')
+        title = titles[name]
+        if name in ('emulator_preview', 'emulator_refresh') and isinstance(handle, AdbEmulator):
+            title += f'（{handle.serial}，{handle.raw_size[0]}×{handle.raw_size[1]}）'
+        top.title('在静态截图上' + title + '；Esc取消')
         scale = min(1.0, (top.winfo_screenwidth() - 80) / SIZE[0], (top.winfo_screenheight() - 140) / SIZE[1])
         width, height = int(SIZE[0] * scale), int(SIZE[1] * scale)
         canvas = tk.Canvas(top, width=width, height=height, cursor='crosshair', highlightthickness=0)
@@ -859,6 +916,18 @@ class Helper:
             self.root.deiconify()
 
         def press(event):
+            if name == 'emulator_preview':
+                return
+            if name == 'emulator_refresh':
+                point = (round(event.x / scale), round(event.y / scale))
+                if not (1100 <= point[0] < SIZE[0] and 450 <= point[1] < 825):
+                    messagebox.showerror('重新选择', '请点击商店右侧黄色“刷新”按钮。', parent=top)
+                    return
+                self.emulator = replace(self.emulator, refresh_point=point)
+                self.save_settings()
+                cancel()
+                self.status.set('模拟器刷新按钮已保存。实际刷新前仍检查 FREE。')
+                return
             if name in ('discard', 'inventory_slots'):
                 point = (round(event.x/scale), round(event.y/scale))
                 if name == 'discard':
@@ -899,7 +968,7 @@ class Helper:
                 self.sell_position.set(f'固定卖出位置：{point[0]}, {point[1]}')
                 logger.info('已设置固定卖出位置：%s', point)
                 cancel()
-                self.status.set('固定卖出位置已保存。买入后会先点击此处，再按 X。')
+                self.status.set('固定卖出位置已保存。买入后会先选中此处，再触发售出。')
                 return
             start[:] = [event.x, event.y]
             if rectangle:
@@ -1056,6 +1125,8 @@ class Helper:
         self.sell_enabled = self.auto_sell.get()
         self.collect_enabled = self.auto_collect.get()
         self.loop_enabled = self.continuous.get()
+        if not self.emulator_requirements(sell=self.sell_enabled):
+            return
         if self.loop_enabled and not (self.sell_enabled and self.collect_enabled):
             self.status.set('连续循环需要勾选自动卖出和自动收金币；单步操作请取消“连续循环”。')
             return
@@ -1089,26 +1160,29 @@ class Helper:
         if self.busy:
             self.status.set('请先停止，等待当前操作结束。')
             return
+        if not self.emulator_requirements():
+            return
         if not self.sync_timing_settings(save=True):
             return
         self.busy = True
         self.input_method = 'message' if self.input_choice.get().startswith('窗口消息') else 'sendinput'
         self.running.set()
-        self.status.set('5秒后只发送一次 D，请切回游戏；F9随时停止。')
+        self.status.set('5秒后只尝试一次免费刷新，请切回游戏；F9随时停止。')
         threading.Thread(target=self.run_refresh_test, daemon=True).start()
 
     def run_refresh_test(self):
         try:
             if not self.wait(5):
                 return
-            handle = game_window()
+            handle = self.get_game_target()
             self.active_handle = handle
             before = self.ensure_free(handle)
             if before is None:
                 return
             if not self.refresh(handle) or not self.verify_refresh(handle, before, getattr(self, 'timing', TimingSettings()).refresh_delay, save=True, max_attempts=1):
                 return
-            self.say('D测试完成：已确认商店卡面变化，自动暂停，未购买。')
+            label = '模拟器刷新' if isinstance(handle, AdbEmulator) else 'D'
+            self.say(f'{label}测试完成：已确认商店卡面变化，自动暂停，未购买。')
         except Exception as error:
             logger.exception('单次D测试失败')
             self.say(str(error))
@@ -1137,8 +1211,9 @@ class Helper:
                     return None
                 frame = capture(handle)
         self.save_free_diagnostics(frame, scores)
+        skipped = '未点击刷新' if isinstance(handle, AdbEmulator) else '未发送 D'
         raise RuntimeError(f'已连续复核{FREE_CHECK_FRAMES}帧，仍未确认 FREE（最高{max(scores):.3f}），'
-                           '已暂停，未发送 D。请检查免费次数或 FREE 文字区域，详见 diagnostics/latest_free.png。')
+                           f'已暂停，{skipped}。请检查免费次数或 FREE 文字区域，详见 diagnostics/latest_free.png。')
 
     def save_free_diagnostics(self, frame, scores):
         folder = BASE/'diagnostics'
@@ -1151,6 +1226,7 @@ class Helper:
 
     @measured_action('refresh_ready')
     def verify_refresh(self, handle, before, delay, save=False, max_attempts=3, search_threshold=None):
+        refresh_label = '按钮刷新' if isinstance(handle, AdbEmulator) else 'D刷新'
         # The caller has already sent the first D. Retries share the run's limit.
         self.refresh_attempts = 1
         for attempt in range(1, max_attempts + 1):
@@ -1164,8 +1240,8 @@ class Helper:
                     return False
                 after = capture(handle)
                 change = shop_change(before, after)
-            logger.info('D刷新结果：input=%s 尝试=%s/%s 卡面差异=%.3f',
-                        self.input_method, attempt, max_attempts, change)
+            logger.info('%s结果：input=%s 尝试=%s/%s 卡面差异=%.3f',
+                        refresh_label, self.input_method, attempt, max_attempts, change)
             if change >= 8 or attempt == max_attempts:
                 break
             if not self.running.is_set():
@@ -1187,7 +1263,7 @@ class Helper:
                 change = shop_change(before, after)
                 if change >= 8:
                     break
-            self.say(f'商店暂未变化，正在重试 D 刷新（第{attempt+1}/{max_attempts}次）。')
+            self.say(f'商店暂未变化，正在重试{refresh_label}（第{attempt+1}/{max_attempts}次）。')
             self.refresh_attempts += 1
             if not self.refresh(handle):
                 return False
@@ -1198,7 +1274,7 @@ class Helper:
             before.save(folder / (stamp + '_before.png'))
             after.save(folder / (stamp + '_after.png'))
         if change < 8:
-            raise RuntimeError(f'D刷新已尝试{self.refresh_attempts}次，商店仍未确认变化（差异{change:.1f}），自动暂停。'
+            raise RuntimeError(f'{refresh_label}已尝试{self.refresh_attempts}次，商店仍未确认变化（差异{change:.1f}），自动暂停。'
                                '详见 helper.log 和 diagnostics。')
         self._shop_snapshot = (time.monotonic(), handle, after)
         return True
@@ -1208,7 +1284,7 @@ class Helper:
         self._shop_snapshot = None
         items = getattr(self, 'inventory_settings', None)
         if cached and cached[1] == handle and time.monotonic()-cached[0] <= .25 and not (items and items.enabled):
-            if user32.GetForegroundWindow() != handle or user32.IsIconic(handle):
+            if not game_is_foreground(handle):
                 raise RuntimeError('已暂停：游戏不在前台。')
             return cached[2]
         return capture(handle)
@@ -1220,7 +1296,7 @@ class Helper:
             if not self.running.is_set():
                 return False
             if self.active_handle is not None:
-                if user32.GetForegroundWindow() != self.active_handle or user32.IsIconic(self.active_handle):
+                if not game_is_foreground(self.active_handle):
                     raise RuntimeError('已暂停：游戏不在前台。切回游戏后按 F8 继续。')
             time.sleep(min(.01, max(0., deadline-time.monotonic())))
         return self.running.is_set()
@@ -1228,6 +1304,15 @@ class Helper:
     def click(self, handle, point, count=1):
         if not self.running.is_set():
             return False
+        if isinstance(handle, AdbEmulator):
+            taps = handle.settings.buy_taps if count == 2 else count
+            for index in range(taps):
+                if index and not self.wait_action(.08):
+                    return False
+                if not self.running.is_set() or not game_is_foreground(handle):
+                    return False
+                handle.tap(point)
+            return self.running.is_set()
         if user32.GetForegroundWindow() != handle:
             raise RuntimeError('已暂停：游戏不在前台。')
         x, y, w, h = geometry(handle)
@@ -1269,12 +1354,15 @@ class Helper:
         """MAA-style down -> paced moves -> up, with an unconditional release."""
         if not self.running.is_set():
             return False
-        if user32.GetForegroundWindow() != handle:
+        if not game_is_foreground(handle):
             raise RuntimeError('已暂停：游戏不在前台，未拖拽。')
         if not all(0 <= p[0] < SIZE[0] and 0 <= p[1] < SIZE[1] for p in (start, end)):
             raise RuntimeError('拖拽坐标超出游戏客户区。')
         duration = getattr(self, 'timing', TimingSettings()).drag_duration if duration is None else duration
         TimingSettings.validate(duration, .01, 5., '拖拽时长')
+        if isinstance(handle, AdbEmulator):
+            handle.swipe(start, end, duration)
+            return self.running.is_set()
         settle = min(1., duration/.65)
         original = geometry(handle)
         x, y, w, h = original
@@ -1358,7 +1446,7 @@ class Helper:
         try:
             if not self.wait(5):
                 return
-            handle = game_window()
+            handle = self.get_game_target()
             self.active_handle = handle
             count = self.collect_coins(handle)
             if count is not None:
@@ -1600,7 +1688,7 @@ class Helper:
         try:
             if not self.wait(2):
                 return
-            handle = game_window()
+            handle = self.get_game_target()
             self.active_handle = handle
             self.balance_start = None
             value = self.read_balance(capture(handle), force=True)
@@ -1617,9 +1705,15 @@ class Helper:
     def press_key(self, handle, key, label):
         if not self.running.is_set():
             return False
-        if user32.GetForegroundWindow() != handle:
+        if not game_is_foreground(handle):
             raise RuntimeError('已暂停：游戏不在前台。')
-        message_mode = self.input_method == 'message'
+        emulator = isinstance(handle, AdbEmulator)
+        if emulator:
+            if key != 0x58 or label != 'X' or not handle.settings.sell_key:
+                raise RuntimeError('此模拟器操作需要已配置的售出键。装备请使用拖拽销毁。')
+            key = ord(handle.settings.sell_key)
+            label = f'模拟器售出键 {handle.settings.sell_key}'
+        message_mode = not emulator and self.input_method == 'message'
         if message_mode:
             # MAA PC defaults to SendMessage keyboard input.
             window_message(handle, 0x0006, 1)  # WM_ACTIVATE / WA_ACTIVE
@@ -1629,7 +1723,8 @@ class Helper:
         else:
             keyboard_event(key)
         try:
-            if not self.wait_action(0.05):
+            held = self.wait(.05) if emulator else self.wait_action(.05)
+            if not held:
                 return False
         finally:
             if message_mode:
@@ -1640,13 +1735,19 @@ class Helper:
         return self.running.is_set()
 
     def refresh(self, handle):
+        if isinstance(handle, AdbEmulator):
+            if handle.settings.refresh_point is None:
+                raise RuntimeError('请先标记模拟器的刷新按钮。')
+            return self.click(handle, handle.settings.refresh_point)
         return self.press_key(handle, 0x44, 'D')
 
     def park_cursor(self, handle):
         if not self.running.is_set():
             return False
-        if user32.GetForegroundWindow() != handle or user32.IsIconic(handle):
+        if not game_is_foreground(handle):
             raise RuntimeError('已暂停：游戏不在前台，未移动指针。')
+        if isinstance(handle, AdbEmulator):
+            return True
         x, y, w, h = geometry(handle)
         if not user32.SetCursorPos(x+round(20*w/SIZE[0]), y+round(20*h/SIZE[1])):
             raise RuntimeError('无法移开鼠标指针，已暂停。')
@@ -1654,6 +1755,7 @@ class Helper:
 
     @measured_action('sale')
     def sell_after_purchase(self, handle, before, shop_point, delay, operator_name='目标干员'):
+        sell_key = handle.settings.sell_key if isinstance(handle, AdbEmulator) else 'X'
         if not self.wait_action(max(0.85, delay)):
             return False
         if not self.park_cursor(handle):
@@ -1675,7 +1777,7 @@ class Helper:
             candidate = UnitSignature.build(before, bought, self.sell_point) if card_delta >= 8 else None
             if frame == 11 or time.monotonic() >= deadline:
                 self.save_trade_diagnostics(before, bought, failed=True, evidence=trace)
-                raise RuntimeError('购买后未确认卡片及固定位置出现变化，已暂停，未点击卖出位置或按 X。请检查卖出点位或入场动画。')
+                raise RuntimeError(f'购买后未确认卡片及固定位置出现变化，已暂停，未点击卖出位置或按 {sell_key}。请检查卖出点位或入场动画。')
             if not self.wait(.06):
                 return False
         self.read_balance(bought)
@@ -1711,13 +1813,13 @@ class Helper:
         failed = gone_streak < 2
         self.save_trade_diagnostics(before, bought, sold, failed=failed, evidence=trace)
         if failed:
-            self.say('已点击固定位置并按一次 X，但多帧仍未确认干员离开，自动暂停，未重复按 X。请查看 diagnostics 截图和特征记录。')
+            self.say(f'已点击固定位置并按一次 {sell_key}，但多帧仍未确认干员离开，自动暂停。请查看 diagnostics 截图和特征记录。')
             return False
         self._coin_seed = (time.monotonic(), handle, sale_frames[-2:])
         if self.collect_enabled:
             self.say(f'已确认{operator_name}卖出，准备收取地面金币。')
         else:
-            self.say(f'已购买{operator_name}，点击固定位置后按 X 卖出；已确认干员离开，自动暂停。')
+            self.say(f'已购买{operator_name}，点击固定位置后按 {sell_key} 卖出；已确认干员离开，自动暂停。')
         return True
 
     def save_trade_diagnostics(self, before, bought, sold=None, failed=False, evidence=None):
@@ -1779,7 +1881,7 @@ class Helper:
             if getattr(self, 'performance_enabled', False):
                 PERFORMANCE.start()
                 profiling = True
-            handle = game_window()
+            handle = self.get_game_target()
             self.active_handle = handle
             while self.running.is_set():
                 self.poll_minute_calibration()
@@ -1820,7 +1922,8 @@ class Helper:
                     if not self.sell_enabled:
                         self.say(f'已双击{target.name}卡片（匹配度{again:.3f}），自动暂停。请确认买入结果。')
                         return
-                    self.say(f'已双击{target.name}卡片（匹配度{again:.3f}），准备点击固定位置并按 X 卖出。')
+                    key = handle.settings.sell_key if isinstance(handle, AdbEmulator) else 'X'
+                    self.say(f'已点击{target.name}卡片（匹配度{again:.3f}），准备选中干员并按 {key} 卖出。')
                     self.current_phase = 'sell'
                     if not self.sell_after_purchase(handle, confirm, point2, delay, operator_name=target.name):
                         return
