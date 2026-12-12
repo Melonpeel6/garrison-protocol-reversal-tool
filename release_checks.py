@@ -87,7 +87,7 @@ def run(report_path=None):
         if not minute_result['complete'] or minute_result['measured_seconds'] != 60:
             raise RuntimeError('Minute calibration failed')
         report['minute_calibration'] = {'window_seconds': 60, 'verified': True}
-        from free_marker import find_free, FREE_THRESHOLD
+        from free_marker import find_free, FREE_THRESHOLD, calibrate_free_region
         free_image = Image.open(resource_path('resources/free_default.png')).convert('RGB')
         region = (0, 0, free_image.width, free_image.height)
         free_score, _ = find_free(free_image, region=region)
@@ -95,6 +95,12 @@ def run(report_path=None):
         if free_score < .99 or empty_score >= FREE_THRESHOLD:
             raise RuntimeError(f'FREE self-test mismatch: {free_score}, {empty_score}')
         report['free_marker'] = {'present_score': free_score, 'absent_score': empty_score}
+        shifted = Image.new('RGB', (1680, 1004), (30, 30, 30))
+        shifted.paste(free_image, (1280, 675))
+        shifted_region = calibrate_free_region(shifted, (1250, 650, 1510, 755))
+        if find_free(shifted)[0] >= FREE_THRESHOLD or find_free(shifted, region=shifted_region)[0] < FREE_THRESHOLD:
+            raise RuntimeError('Shifted FREE calibration failed')
+        report['free_marker']['shifted_calibration'] = True
         from purchase_policy import PurchasePolicy
         from types import SimpleNamespace
         policy = PurchasePolicy()

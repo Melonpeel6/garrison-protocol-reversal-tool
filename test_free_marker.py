@@ -54,9 +54,43 @@ class FreeMarkerVisionTests(unittest.TestCase):
         score, _ = vision.find_free(image, region=self.region)
         self.assertLess(score, vision.FREE_THRESHOLD)
 
+    def test_shifted_free_and_counter_can_be_calibrated_outside_legacy_region(self):
+        frame = Image.new('RGB', app.SIZE, (25, 25, 25))
+        frame.paste(self.image, (1340, 650))
+        selection = (1340, 650, 1540, 755)
+        self.assertLess(vision.find_free(frame)[0], vision.FREE_THRESHOLD)
+        region = vision.calibrate_free_region(frame, selection)
+        self.assertTrue(vision.valid_free_region(region))
+        self.assertGreaterEqual(vision.find_free(frame, region=region)[0], vision.FREE_THRESHOLD)
+
+    def test_button_only_selection_does_not_learn_a_paid_refresh(self):
+        frame = Image.new('RGB', app.SIZE, (25, 25, 25))
+        frame.paste(self.image, (1340, 650))
+        with self.assertRaisesRegex(ValueError, '未检测到'):
+            vision.calibrate_free_region(frame, (1340, 705, 1540, 755))
+
+    def test_local_report_distinguishes_shifted_marker_from_missing_marker(self):
+        helper = app.Helper.__new__(app.Helper)
+        helper.templates = {}
+        helper.target_library = Mock(enabled=Mock(return_value=[]))
+        helper.threshold = Mock(get=Mock(return_value='.93'))
+        frame = Image.new('RGB', app.SIZE, (25, 25, 25))
+        self.assertIn('商店右侧未识别到', helper.screenshot_report(frame))
+        frame.paste(self.image, (1340, 650))
+        self.assertIn('其他位置检测到', helper.screenshot_report(frame))
+        helper.free_region = vision.calibrate_free_region(frame, (1340, 650, 1540, 755))
+        self.assertIn('当前 FREE 位置：已识别', helper.screenshot_report(frame))
+
 
 class FreeGuardTests(unittest.TestCase):
     setUp = test_wuyou_helper.HelperTests.setUp
+
+    def test_live_guard_checks_configured_region_without_authorizing_other_positions(self):
+        helper = self.helper
+        helper.free_region = (1358, 650, 1522, 720)
+        with patch.object(app, 'find_free', return_value=(.92, (1440, 685))) as find:
+            self.assertIs(helper.ensure_free(42, image := Image.new('RGB', app.SIZE)), image)
+        find.assert_called_once_with(image, region=helper.free_region)
 
     def test_logged_near_cutoff_score_passes_independent_threshold(self):
         image = Image.new('RGB', app.SIZE, 'black')

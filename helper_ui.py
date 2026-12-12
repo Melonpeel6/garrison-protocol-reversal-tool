@@ -287,11 +287,14 @@ class HelperUI:
         right = self.panel(columns)
         right.grid(row=0, column=1, sticky='nsew')
         self.label(left, '识别模板与操作位置', 13, bold=True).pack(anchor='w', padx=18, pady=(16, 12))
-        for name, label in [('free', 'FREE 免费标记'), ('coin', '地面金币模板'), ('money', '右下角金币余额区域')]:
+        for name, label in [('free', 'FREE 状态（检测用）'), ('coin', '地面金币模板'), ('money', '右下角金币余额区域')]:
             row = tk.Frame(left, bg=PANEL)
             row.pack(fill='x', padx=18, pady=7)
             self.label(row, label, 10).pack(side='left')
             self.button(row, '重新框选', lambda n=name: self.h.calibrate(n), edit=True).pack(side='right')
+        self.label(left, 'FREE 只用于确认免费，D 键触发刷新。位置偏移时才需框选。', 9, MUTED,
+                   wraplength=410, justify='left').pack(anchor='w', padx=18, pady=(3, 5))
+        self.button(left, '检测本地截图', self.h.test_screenshot_file, edit=True).pack(anchor='w', padx=18, pady=(8, 5))
         for variable, name in [(self.h.sell_position, 'sell'), (self.h.coin_position, 'coin_target')]:
             row = tk.Frame(left, bg=PANEL)
             row.pack(fill='x', padx=18, pady=7)

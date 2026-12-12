@@ -8,6 +8,7 @@ from app_paths import resource_path
 from performance_stats import PERFORMANCE
 
 FREE_REGION = (1450, 595, 1650, 650)
+FREE_CALIBRATION_AREA = (1100, 450, 1680, 825)
 FREE_THRESHOLD = .90
 FREE_CHECK_FRAMES = 8
 
@@ -61,3 +62,25 @@ def find_free(image, user_template=None, region=FREE_REGION):
             if score > best[0]:
                 best = float(score), (x1+point[0]+w/2, y1+point[1]+h/2)
     return best
+
+
+def valid_free_region(region):
+    if not isinstance(region, (tuple, list)) or len(region) != 4 or not all(type(n) is int for n in region):
+        return False
+    x1, y1, x2, y2 = region
+    left, top, right, bottom = FREE_CALIBRATION_AREA
+    return left <= x1 < x2 <= right and top <= y1 < y2 <= bottom and 24 <= x2-x1 <= 270 and 12 <= y2-y1 <= 140
+
+
+def calibrate_free_region(image, selection):
+    """Validate the actual FREE word, then keep only a small search area around it."""
+    x1, y1, x2, y2 = selection
+    left, top, right, bottom = FREE_CALIBRATION_AREA
+    selection = (max(left, x1), max(top, y1), min(right, x2), min(bottom, y2))
+    if selection[2]-selection[0] < 24 or selection[3]-selection[1] < 12:
+        raise ValueError('请在商店右侧框住完整 FREE 字样，可连右侧次数一起框。')
+    score, point = find_free(image, region=selection)
+    if point is None or score < FREE_THRESHOLD:
+        raise ValueError(f'选区未检测到完整 FREE 字样（匹配度 {score:.2f}）。请确认画面确实显示 FREE，并把四个字母都框进去。')
+    x, y = map(round, point)
+    return (max(left, x-82), max(top, y-35), min(right, x+82), min(bottom, y+35))

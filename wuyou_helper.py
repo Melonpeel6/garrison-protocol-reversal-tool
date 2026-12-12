@@ -12,11 +12,12 @@ from pathlib import Path
 from app_paths import data_dir, resource_path, APP_NAME, APP_VERSION, init_frozen_runtime
 init_frozen_runtime()
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 from operator_targets import TargetLibrary
 from helper_ui import HelperUI
 from money_reader import MoneyReader, DEFAULT_MONEY_REGION
-from free_marker import find_free, FREE_REGION, FREE_THRESHOLD, FREE_CHECK_FRAMES
+from free_marker import (find_free, FREE_REGION, FREE_THRESHOLD, FREE_CHECK_FRAMES,
+                         FREE_CALIBRATION_AREA, calibrate_free_region, valid_free_region)
 from purchase_policy import PurchasePolicy
 from item_targets import ItemLibrary
 from item_automation import InventorySettings, ItemAutomation
@@ -31,7 +32,7 @@ from minute_calibration import MinuteCalibration, measured_action
 try:
     import cv2
     import numpy as np
-    from PIL import ImageGrab, ImageTk
+    from PIL import Image, ImageGrab, ImageTk
 except ImportError:
     tk.Tk().withdraw()
     messagebox.showerror('缺少依赖', '请先运行 start.cmd，或安装 pillow、numpy、opencv-python。')
@@ -124,6 +125,8 @@ def load_settings():
                 0 <= region[0] < region[2] <= SIZE[0] and 0 <= region[1] < region[3] <= SIZE[1]):
             region = DEFAULT_MONEY_REGION
         settings['money_region'] = tuple(region)
+        free_region = settings.get('free_region')
+        settings['free_region'] = tuple(free_region) if valid_free_region(free_region) else FREE_REGION
         lower, upper = settings.get('funds_low', 20), settings.get('funds_resume', 40)
         try:
             PurchasePolicy.validate_limits(lower, upper)
@@ -360,6 +363,7 @@ class Helper:
         self.item_automation = ItemAutomation(self, self.item_library, self.inventory_settings, capture, find, patch_change)
         self._coin_observed = {}
         self.money_region = settings['money_region']
+        self.free_region = settings.get('free_region', FREE_REGION)
         self.input_method = settings.get('input_method', 'sendinput')
         self.input_choice = tk.StringVar(value=('窗口消息（兼容）' if self.input_method == 'message'
                                                else '前台输入（推荐）'))
@@ -416,6 +420,7 @@ class Helper:
         settings['funds_low'], settings['funds_resume'] = policy.low_balance, policy.resume_balance
         settings.update(getattr(self, 'timing', TimingSettings()).dump())
         settings['balance_ocr_enabled'] = self.get_purchase_policy().enabled
+        settings['free_region'] = getattr(self, 'free_region', FREE_REGION)
         settings['continue_on_coin_uncertainty'] = getattr(self, 'skip_uncertain_coins', False)
         path = BASE / 'helper_settings.json'
         temporary = path.with_suffix('.tmp')
@@ -717,16 +722,18 @@ class Helper:
             if not policy.allows(target):
                 logger.info('资金保护跳过：name=%s balance=%s mode=%s', target.name, policy.balance, policy.mode)
                 continue
-            if target.name_anchor_y is None:
-                score, point = find(image, target.template, SHOP_REGION)
-            else:
-                score, point = find_operator_context(image, target.template, target.name_anchor_y, threshold)
+            score, point = self.match_operator(image, target, threshold)
             logger.info('目标识别：name=%s score=%.4f point=%s', target.name, score, point)
             matches.append((target, score, point))
         if not matches:
             return None, -1., None
         qualified = [match for match in matches if match[1] >= threshold]
         return min(qualified, key=lambda match: match[2][0]) if qualified else max(matches, key=lambda match: match[1])
+
+    def match_operator(self, image, target, threshold):
+        if target.name_anchor_y is None:
+            return find(image, target.template, SHOP_REGION)
+        return find_operator_context(image, target.template, target.name_anchor_y, threshold)
 
     def stop(self):
         self.running.clear()
@@ -772,6 +779,54 @@ class Helper:
         # Give the user time to bring the unobstructed game to the foreground.
         self.root.after(1800, lambda: self.select(name, target))
 
+    def test_screenshot_file(self):
+        if not self.can_configure():
+            return
+        filename = filedialog.askopenfilename(parent=self.root, title='选择游戏客户区截图',
+            filetypes=[('截图', '*.png *.jpg *.jpeg *.bmp')])
+        if not filename:
+            return
+        try:
+            with Image.open(filename) as source:
+                width, height = source.size
+                if width < 600 or height < 400 or abs(width/height-SIZE[0]/SIZE[1]) > .12:
+                    raise ValueError('请使用完整游戏客户区截图，裁掉桌面、窗口边框和黑边。')
+                image = source.convert('RGB').resize(SIZE)
+            report = self.screenshot_report(image)
+        except (OSError, ValueError, Image.DecompressionBombError, RuntimeError) as error:
+            messagebox.showerror('截图检测失败', str(error), parent=self.root)
+            return
+        messagebox.showinfo('离线截图识别结果', report, parent=self.root)
+
+    def screenshot_report(self, image):
+        score, _ = self.match_free(image)
+        lines = [f'当前 FREE 位置：{"已识别" if score >= FREE_THRESHOLD else "未确认"}（{max(0., score):.3f} / {FREE_THRESHOLD:.2f}）']
+        if score < FREE_THRESHOLD:
+            wide_score, _ = find_free(image, region=FREE_CALIBRATION_AREA)
+            if wide_score >= FREE_THRESHOLD:
+                lines.append('商店右侧其他位置检测到 FREE。请在游戏里用“重新框选”校准位置。')
+            else:
+                lines.append('商店右侧未识别到 FREE。请检查截图是否实际显示免费次数。')
+        threshold = float(self.threshold.get())
+        if not .85 <= threshold <= .99:
+            raise ValueError('请把干员识别阈值设为0.85～0.99。')
+        for target in self.target_library.enabled():
+            if target.template is None:
+                lines.append(f'{target.name}：缺少有效模板')
+                continue
+            result, _ = self.match_operator(image, target, threshold)
+            lines.append(f'{target.name}：{"已识别" if result >= threshold else "未确认"}（{result:.3f} / {threshold:.2f}）')
+        if self.templates.get('coin') is not None:
+            coin, _ = find_coin(image, self.templates['coin'], self.inventory_settings.region)
+            lines.append(f'地面金币：{"已识别" if coin >= COIN_THRESHOLD else "未确认"}（{coin:.3f} / {COIN_THRESHOLD:.2f}）')
+        return '\n'.join(lines)
+
+    def match_free(self, image):
+        region = getattr(self, 'free_region', FREE_REGION)
+        if region == FREE_REGION:
+            return find_free(image, self.templates.get('free'))
+        return find_free(image, region=region)
+
     def select(self, name, target=None):
         try:
             shot = capture(game_window())
@@ -781,7 +836,7 @@ class Helper:
             return
         top = tk.Toplevel(self.root)
         titles = {'sell': '点击固定卖出位置', 'coin_target': '点击金币要拖入的干员身体中心',
-                  'coin': '框选地面金币本体', 'wuyou': '框选乌有姓名', 'free': '框选FREE文字',
+                  'coin': '框选地面金币本体', 'wuyou': '框选乌有姓名', 'free': '框住右侧完整 FREE 字样，可包含次数',
                   'operator': '框选干员姓名：' + (target['name'] if target else ''),
                   'money': '框选右下角金币余额数字，不包含图标',
                   'item_shop': '框选商店道具名称', 'item_icon': '框选道具栏内图标',
@@ -870,6 +925,23 @@ class Helper:
                 cancel()
                 self.ui.items.refresh()
                 return
+            if name == 'free':
+                try:
+                    location = calibrate_free_region(shot, region)
+                except ValueError as error:
+                    messagebox.showerror('FREE 未确认', str(error), parent=top)
+                    return
+                previous = self.free_region
+                self.free_region = location
+                try:
+                    self.save_settings()
+                except OSError as error:
+                    self.free_region = previous
+                    messagebox.showerror('保存失败', str(error), parent=top)
+                    return
+                cancel()
+                self.say('FREE 位置已通过文字验证并保存。')
+                return
             max_width, max_height = (300, 80) if name in ('operator', 'money', 'item_shop') else (150, 150) if name == 'item_icon' else (150, 70)
             if x2 - x1 < 15 or y2 - y1 < 12 or x2 - x1 > max_width or y2 - y1 > max_height:
                 messagebox.showerror('重新框选', f'请紧贴文字框选，宽15～{max_width}、高12～{max_height}像素。', parent=top)
@@ -885,9 +957,8 @@ class Helper:
                                            bounds[1] <= y1 < y2 <= bounds[3]):
                 messagebox.showerror('区域不符', '请框选卡片底部的名称。干员可带姓名上方一小行文字，请避开头像与动画边框。', parent=top)
                 return
-            if (name == 'wuyou' and y1 < 880) or (name == 'free' and not (
-                    FREE_REGION[0] <= x1 < x2 <= FREE_REGION[2] and FREE_REGION[1] <= y1 < y2 <= FREE_REGION[3])):
-                messagebox.showerror('区域不符', '请框选商店底部“乌有”姓名，或右侧刷新按钮上方的“FREE”。', parent=top)
+            if name == 'wuyou' and y1 < 880:
+                messagebox.showerror('区域不符', '请框选商店底部“乌有”姓名。', parent=top)
                 return
             if name == 'coin' and not (COIN_REGION[0] <= x1 < x2 <= COIN_REGION[2] and
                                        COIN_REGION[1] <= y1 < y2 <= COIN_REGION[3]):
@@ -933,7 +1004,7 @@ class Helper:
             self.templates[name] = template
             cv2.imencode('.png', template)[1].tofile(BASE / (name + '.png'))
             cancel()
-            self.status.set({'wuyou': '乌有姓名', 'free': '免费标记', 'coin': '金币模板'}[name] + '已记录。')
+            self.status.set({'wuyou': '乌有姓名', 'coin': '金币模板'}[name] + '已记录。')
 
         canvas.bind('<ButtonPress-1>', press)
         canvas.bind('<B1-Motion>', move)
@@ -960,9 +1031,6 @@ class Helper:
             self.stop()
             return
         if self.busy:
-            return
-        if self.templates.get('free') is None:
-            self.status.set('请先在设置页框选 FREE 标记。')
             return
         targets = self.target_library.enabled()
         if not self.sync_funds_settings():
@@ -1021,9 +1089,6 @@ class Helper:
         if self.busy:
             self.status.set('请先停止，等待当前操作结束。')
             return
-        if self.templates.get('free') is None:
-            self.status.set('请先框选 FREE 标记，再测试刷新。')
-            return
         if not self.sync_timing_settings(save=True):
             return
         self.busy = True
@@ -1059,7 +1124,7 @@ class Helper:
         for attempt in range(FREE_CHECK_FRAMES):
             if not self.running.is_set():
                 return None
-            score, point = find_free(frame, self.templates.get('free'))
+            score, point = self.match_free(frame)
             scores.append(float(score))
             logger.info('FREE刷新前复核：frame=%s/%s score=%.4f threshold=%.2f point=%s',
                         attempt+1, FREE_CHECK_FRAMES, score, FREE_THRESHOLD, point)
@@ -1078,9 +1143,10 @@ class Helper:
     def save_free_diagnostics(self, frame, scores):
         folder = BASE/'diagnostics'
         folder.mkdir(exist_ok=True)
-        frame.crop(FREE_REGION).save(folder/'latest_free.png')
+        region = getattr(self, 'free_region', FREE_REGION)
+        frame.crop(region).save(folder/'latest_free.png')
         (folder/'latest_free.json').write_text(json.dumps({
-            'scores': scores, 'threshold': FREE_THRESHOLD, 'region': FREE_REGION,
+            'scores': scores, 'threshold': FREE_THRESHOLD, 'region': region,
             'time': time.strftime('%Y-%m-%d %H:%M:%S')}, ensure_ascii=False, indent=2), encoding='utf-8')
 
     @measured_action('refresh_ready')
