@@ -309,6 +309,12 @@ class HelperUI:
                                      font=(FONT, 10), anchor='w', padx=0, pady=7, highlightthickness=0)
             control.pack(anchor='w', padx=18)
             self.edit_controls.append(control)
+        coin_recovery = tk.Checkbutton(right, text='金币确认失败时跳过本轮剩余金币',
+            variable=self.h.continue_on_coin_uncertainty, command=self.h.apply_coin_uncertainty,
+            bg=PANEL, fg=TEXT, activebackground=PANEL, activeforeground=TEXT,
+            selectcolor=DEEP, font=(FONT, 10), anchor='w', pady=7, highlightthickness=0)
+        coin_recovery.pack(anchor='w', padx=18)
+        self.edit_controls.append(coin_recovery)
         entries = tk.Frame(right, bg=PANEL)
         entries.pack(fill='x', padx=18, pady=12)
         for col, (label, variable) in enumerate([('刷新等待 / 秒', self.h.delay), ('干员识别阈值', self.h.threshold), ('刷新总上限', self.h.limit)]):

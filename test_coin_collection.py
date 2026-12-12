@@ -189,12 +189,78 @@ class CoinTests(unittest.TestCase):
     def test_flashing_coin_after_drag_is_not_counted_as_collected(self):
         point = (1050, 565)
         matches = [(0.99, point), (0.99, point), (0.2, point),
-                   (0.99, point), (0.2, point), (0.99, point)]
+                   (0.99, point), (0.2, point), (0.99, point)]+[(0.99, point)]*8
         with patch.object(app, 'capture'), \
                 patch.object(app, 'find_coin', side_effect=matches), \
                 patch.object(self.h, 'wait', return_value=True), \
                 patch.object(self.h, 'drag', return_value=True) as drag:
             with self.assertRaisesRegex(RuntimeError, '未确认金币消失'):
+                self.h.collect_coins(42)
+        drag.assert_called_once()
+
+    def test_same_slot_refill_is_rescanned_after_two_balance_confirmations(self):
+        point = (1050, 565)
+        self.h.balance_reader = Mock()
+        forced_amounts = iter([49, 51, 51, 51, 52])
+        locations = [(0.99, point)]*7 + [(0.2, point)]*10
+
+        def balance(_, force=False):
+            if force:
+                amount = next(forced_amounts)
+                self.h.get_purchase_policy().observe(amount, .99)
+                return amount
+
+        with patch.object(app, 'capture'), \
+                patch.object(app, 'find_coin', side_effect=locations), \
+                patch.object(self.h, 'read_balance', side_effect=balance), \
+                patch.object(self.h, 'wait', return_value=True), \
+                patch.object(self.h, 'drag', return_value=True) as drag:
+            self.assertEqual(self.h.collect_coins(42), 2)
+        self.assertEqual([call.args for call in drag.call_args_list], [(42, point, app.DEFAULT_COIN_TARGET)]*2)
+
+    def test_late_game_update_can_confirm_without_a_second_drag(self):
+        point = (1050, 565)
+        matches = [(0.99, point)]*6 + [(0.2, point)]*10
+        with patch.object(app, 'capture'), \
+                patch.object(app, 'find_coin', side_effect=matches), \
+                patch.object(self.h, 'wait', return_value=True), \
+                patch.object(self.h, 'drag', return_value=True) as drag:
+            self.assertEqual(self.h.collect_coins(42), 1)
+        drag.assert_called_once()
+
+    def test_opt_in_skips_unconfirmed_coin_only_in_continuous_mode(self):
+        point = (1050, 565)
+        self.h.skip_uncertain_coins = True
+        with patch.object(app, 'capture'), \
+                patch.object(app, 'find_coin', return_value=(.99, point)), \
+                patch.object(self.h, 'wait', return_value=True), \
+                patch.object(self.h, 'drag', return_value=True) as drag:
+            self.h.loop_enabled = True
+            self.assertEqual(self.h.collect_coins(42), 0)
+            self.assertTrue(self.h.coin_step_skipped)
+            self.assertEqual(self.h._coin_observed, {})
+            drag.assert_called_once()
+            self.h.loop_enabled = False
+            with self.assertRaisesRegex(RuntimeError, '未重复拖拽'):
+                self.h.collect_coins(42)
+
+    def test_single_spurious_balance_increase_cannot_confirm_replacement(self):
+        point = (1050, 565)
+        self.h.balance_reader = Mock()
+        amounts = iter([49, 51]+[49]*11)
+
+        def balance(_, force=False):
+            if force:
+                amount = next(amounts)
+                self.h.get_purchase_policy().observe(amount, .99)
+                return amount
+
+        with patch.object(app, 'capture'), \
+                patch.object(app, 'find_coin', return_value=(.99, point)), \
+                patch.object(self.h, 'read_balance', side_effect=balance), \
+                patch.object(self.h, 'wait', return_value=True), \
+                patch.object(self.h, 'drag', return_value=True) as drag:
+            with self.assertRaisesRegex(RuntimeError, '未重复拖拽'):
                 self.h.collect_coins(42)
         drag.assert_called_once()
 

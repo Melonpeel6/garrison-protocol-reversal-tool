@@ -97,6 +97,7 @@ COIN_THRESHOLD = 0.86
 COIN_SCAN_FRAMES = 5
 COIN_CONFIRM_FRAMES = 5
 COIN_ABSENT_FRAMES = 5
+COIN_RESULT_FRAMES = 12
 SHOP_REGION = (165, 900, 1438, 1004)
 
 
@@ -320,6 +321,8 @@ class Helper:
         self.limit = tk.StringVar(value='200')
         settings = load_settings()
         self.balance_ocr_enabled = tk.BooleanVar(value=settings.get('balance_ocr_enabled', True) is not False)
+        self.continue_on_coin_uncertainty = tk.BooleanVar(value=settings.get('continue_on_coin_uncertainty') is True)
+        self.skip_uncertain_coins = self.continue_on_coin_uncertainty.get()
         self.purchase_policy.enabled = self.balance_ocr_enabled.get()
         self.timing = TimingSettings.load(settings)
         self.delay.set(str(self.timing.refresh_delay))
@@ -390,6 +393,7 @@ class Helper:
         settings['funds_low'], settings['funds_resume'] = policy.low_balance, policy.resume_balance
         settings.update(getattr(self, 'timing', TimingSettings()).dump())
         settings['balance_ocr_enabled'] = self.get_purchase_policy().enabled
+        settings['continue_on_coin_uncertainty'] = getattr(self, 'skip_uncertain_coins', False)
         path = BASE / 'helper_settings.json'
         temporary = path.with_suffix('.tmp')
         temporary.write_text(json.dumps(settings, indent=2), encoding='utf-8')
@@ -574,6 +578,13 @@ class Helper:
         self.save_settings()
         self.say('余额OCR已开启，将重新读取余额。' if policy.enabled else
                  '余额OCR已关闭，资金保护暂停；所有勾选目标仍可购买。遮挡金币需开启OCR验证。')
+
+    def apply_coin_uncertainty(self):
+        if self.can_configure():
+            self.skip_uncertain_coins = self.continue_on_coin_uncertainty.get()
+            self.save_settings()
+            self.say('金币结果无法确认时将跳过本轮剩余收取。' if self.skip_uncertain_coins else
+                     '金币结果无法确认时将暂停。')
 
     def prepare_items(self, handle):
         controller = getattr(self, 'item_automation', None)
@@ -1265,6 +1276,7 @@ class Helper:
 
     def collect_coins(self, handle):
         self.current_phase = 'collect'
+        self.coin_step_skipped = False
         template = self.templates.get('coin')
         if template is None:
             raise RuntimeError('缺少金币模板，请先点⑤框选地面金币。')
@@ -1296,7 +1308,7 @@ class Helper:
             logger.info('金币识别：score=%.4f point=%s target=%s', score, point, self.coin_target)
             if point is None or score < COIN_THRESHOLD:
                 if any(time.monotonic()-stamp < 30 for _, stamp in getattr(self, '_coin_observed', {}).values()):
-                    raise RuntimeError('刚才记录的金币可能被完全遮挡，已暂停，未盲拖。请调整干员站位。')
+                    return self.finish_uncertain_coins(count, first, before, '刚才记录的金币可能被完全遮挡，请调整干员站位。')
                 if count:
                     self.save_coin_diagnostics(first, before)
                 return count
@@ -1315,13 +1327,14 @@ class Helper:
                         abs(point[0]-stable_point[0]), abs(point[1]-stable_point[1])) <= 12:
                     break
             else:
-                self.save_coin_diagnostics(before, confirm, failed=True)
-                raise RuntimeError('金币位置仍在变化或持续闪烁，5帧内未能复核同一位置，未拖拽，已暂停。')
+                return self.finish_uncertain_coins(count, before, confirm, '金币位置仍在变化或持续闪烁，5帧内未能复核同一位置，未拖拽。')
             amount_before = None
-            if stable_hit.partial:
+            if stable_hit.partial or (self.get_purchase_policy().enabled and hasattr(self, 'balance_reader')):
                 amount_before = self.read_balance(confirm, force=True)
-                if amount_before is None or not self.get_purchase_policy().valid:
-                    raise RuntimeError('遮挡金币需读取可信余额验证收取，请先校准余额区域。')
+                if not self.get_purchase_policy().enabled or not self.get_purchase_policy().valid:
+                    amount_before = None
+            if stable_hit.partial and amount_before is None:
+                return self.finish_uncertain_coins(count, before, confirm, '遮挡金币需读取可信余额验证收取，请开启OCR并检查余额区域。')
             if not self.drag(handle, stable_hit.grab, self.coin_target):
                 return None
             if not self.wait_action(0.6):
@@ -1330,8 +1343,10 @@ class Helper:
             region = (max(0, px-35), max(0, py-35), min(SIZE[0], px+35), min(SIZE[1], py+35))
             absent = present = 0
             clear_frames = []
-            for frame in range(8):
-                if frame and not self.wait_action(.14):
+            first_gain = None
+            same_slot_refilled = False
+            for frame in range(COIN_RESULT_FRAMES):
+                if frame and not (self.wait_action(.14) if present < 2 else self.wait(.12)):
                     return None
                 after = capture(handle)
                 remaining = self.coin_detection(after, template, region).score
@@ -1344,23 +1359,55 @@ class Helper:
                     clear_frames.append(after)
                 logger.info('金币拖拽后多帧检查：frame=%s score=%.4f 连续未见=%s 仍在=%s',
                             frame+1, remaining, absent, present)
-                if absent >= COIN_ABSENT_FRAMES or present >= 2:
+                if absent >= COIN_ABSENT_FRAMES:
                     break
-            amount_after = self.read_balance(after, force=True)
-            if absent < COIN_ABSENT_FRAMES:
-                self.save_coin_diagnostics(before, after, failed=True)
-                raise RuntimeError('拖拽后多帧检查未确认金币消失，已暂停，未重复拖拽。请检查金币拖入的目标干员位置。')
-            if stable_hit.partial and (amount_after is None or not self.get_purchase_policy().valid or amount_after <= amount_before):
-                self.save_coin_diagnostics(before, after, failed=True)
-                raise RuntimeError('遮挡金币拖拽后未确认余额增加，已暂停，未重复操作。')
+                if amount_before is not None and remaining >= .8 and present >= 2:
+                    amount = self.read_balance(after, force=True)
+                    # A remaining icon alone cannot distinguish a failed drag from
+                    # a replacement coin. Require corroborated, plausible income.
+                    if (amount is not None and self.get_purchase_policy().valid and
+                            1 <= amount-amount_before <= 3):
+                        if amount == first_gain:
+                            same_slot_refilled = True
+                            break
+                        first_gain = amount
+                    else:
+                        first_gain = None
+                else:
+                    first_gain = None
+            if not self.running.is_set():
+                return None
+            if not same_slot_refilled:
+                amount_after = self.read_balance(after, force=True)
+                if absent < COIN_ABSENT_FRAMES:
+                    return self.finish_uncertain_coins(count, before, after,
+                        '拖拽后多帧检查未确认金币消失或余额增加，未重复拖拽。请检查金币拖入点位。')
+                if stable_hit.partial and (amount_after is None or not self.get_purchase_policy().valid or amount_after <= amount_before):
+                    return self.finish_uncertain_coins(count, before, after, '遮挡金币拖拽后未确认余额增加，未重复操作。')
             self._coin_observed = {k: value for k, value in getattr(self, '_coin_observed', {}).items()
                                    if math.dist(value[0], stable_point) >= 30}
             count += 1
             # These are five distinct, already captured full frames. Inspect the
             # whole inventory in them before taking five redundant new pictures.
             pending = deque(clear_frames[-COIN_SCAN_FRAMES:])
-            self.say(f'已确认{count}处金币图标消失，继续查找地面金币。')
+            if same_slot_refilled:
+                pending.clear()
+                self.say(f'已确认本次金币入账，原格仍有金币。重新识别下一枚（本轮已收{count}枚）。')
+            else:
+                self.say(f'已确认{count}处金币图标消失，继续查找地面金币。')
         return None
+
+    def finish_uncertain_coins(self, count, before, after, reason):
+        may_continue = getattr(self, 'loop_enabled', False) and getattr(self, 'skip_uncertain_coins', False)
+        self.save_coin_diagnostics(before, after, failed=True, continued=may_continue)
+        if not self.running.is_set():
+            return None
+        if may_continue:
+            self._coin_observed = {}
+            self.coin_step_skipped = True
+            self.say(reason+' 已跳过本轮剩余金币，继续循环。')
+            return count
+        raise RuntimeError(reason+' 已暂停。')
 
     def coin_detection(self, image, template, region=None):
         settings = getattr(self, 'inventory_settings', None)
@@ -1380,11 +1427,13 @@ class Helper:
         hit = partial_icon(image, template, region, slots)
         return hit or IconDetection(score, point, point)
 
-    def save_coin_diagnostics(self, before, after, failed=False):
+    def save_coin_diagnostics(self, before, after, failed=False, continued=False):
         folder = BASE / 'diagnostics'
         folder.mkdir(exist_ok=True)
         stamp = (time.strftime('%Y%m%d_%H%M%S') + '_coin' if failed or not self.loop_enabled
                  else 'latest_coin')
+        if continued:
+            stamp = 'latest_coin_uncertain'
         images = [(folder/(stamp+'_before.png'), before), (folder/(stamp+'_after.png'), after)]
         writer = getattr(self, 'diagnostic_writer', None)
         if writer is not None and not failed:
@@ -1693,7 +1742,8 @@ class Helper:
                     if not self.loop_enabled:
                         self.say(f'本轮买卖完成，已确认{count}处金币图标消失，自动暂停。')
                         return
-                    self.say(f'闭环完成{cycles}轮，累计收取{collected}处金币、刷新{refreshes}次；继续下一轮。')
+                    skipped = '（本轮跳过未确认金币）' if getattr(self, 'coin_step_skipped', False) else ''
+                    self.say(f'闭环完成{cycles}轮{skipped}，累计收取{collected}处金币、刷新{refreshes}次；继续下一轮。')
                     self.current_phase = 'waiting'
                     continue
                 controller = getattr(self, 'item_automation', None)
