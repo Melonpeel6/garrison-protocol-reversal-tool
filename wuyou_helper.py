@@ -363,6 +363,12 @@ class Helper:
         self.threshold = tk.StringVar(value='0.93')
         self.limit = tk.StringVar(value='200')
         settings = load_settings()
+        saved_target = settings.get('recovery_target_key')
+        candidates = self.target_library.targets
+        recovery_target = next((target for target in candidates if target.key == saved_target), None)
+        if 'recovery_target_key' not in settings:
+            recovery_target = next((target for target in candidates if target.enabled and target.replenishes_funds), None)
+        self.set_recovery_target(recovery_target)
         self.emulator = EmulatorSettings.load(settings.get('emulator'), SIZE)
         self.balance_ocr_enabled = tk.BooleanVar(value=settings.get('balance_ocr_enabled', True) is not False)
         self.continue_on_coin_uncertainty = tk.BooleanVar(value=settings.get('continue_on_coin_uncertainty') is True)
@@ -436,6 +442,7 @@ class Helper:
             settings['inventory'] = self.inventory_settings.dump()
         policy = self.get_purchase_policy()
         settings['funds_low'], settings['funds_resume'] = policy.low_balance, policy.resume_balance
+        settings['recovery_target_key'] = policy.recovery_target_key or ''
         settings.update(getattr(self, 'timing', TimingSettings()).dump())
         settings['balance_ocr_enabled'] = self.get_purchase_policy().enabled
         settings['free_region'] = getattr(self, 'free_region', FREE_REGION)
@@ -611,7 +618,7 @@ class Helper:
     def apply_funds_settings(self):
         if self.can_configure() and self.sync_funds_settings(save=True):
             policy = self.get_purchase_policy()
-            self.say(f'资金保护已保存：低于{policy.low_balance}仅买乌有、诗怀雅，达到{policy.resume_balance}恢复其他购买。')
+            self.say(f'资金保护已保存。低于{policy.low_balance}时只买已启用的补金币目标，达到{policy.resume_balance}后恢复其他购买。')
 
     def apply_balance_ocr(self):
         if not self.can_configure():
@@ -745,8 +752,30 @@ class Helper:
             self.status.set('先选中要移出目标列表的那一行。')
             return
         self.target_library.remove(selected[0])
+        if self.get_purchase_policy().recovery_target_key == selected[0]:
+            self.set_recovery_target(None)
+            self.save_settings()
         self.ui.refresh_targets()
         self.say('目标已移出列表，原模板图像仍保留在程序目录。')
+
+    def set_recovery_target(self, target):
+        policy = self.get_purchase_policy()
+        policy.recovery_target_key = target.key if target else ''
+        policy.recovery_target_name = target.name if target else ''
+
+    def choose_recovery_target(self, clear=False):
+        if not self.can_configure():
+            return
+        selected = self.target_table.selection()
+        if not clear and not selected:
+            self.status.set('请先在目标列表里选中一名干员。')
+            return
+        target = None if clear else next((t for t in self.target_library.targets if t.key == selected[0]), None)
+        self.set_recovery_target(target)
+        self.save_settings()
+        self.ui.refresh_targets(selected=selected[0] if selected else None)
+        self.say(f'已将 {target.name} 设为补金币目标。启用该目标后才能购买。' if target else
+                 '已清除补金币目标。资金保护触发时会暂停购买，继续检查免费刷新。')
 
     def on_target_click(self, event):
         if self.target_table.identify_column(event.x) != '#1':
@@ -1908,7 +1937,7 @@ class Helper:
                     target, again, point2 = decision.target, decision.score, decision.point
                     self.current_target_name = target.name
                     confirm = image
-                    if not target.replenishes_funds:
+                    if not self.get_purchase_policy().is_recovery_target(target):
                         # Refresh the amount from this exact confirmation frame, before clicking.
                         amount = self.read_balance(confirm, force=True)
                         if amount is None or not self.get_purchase_policy().allows(target):

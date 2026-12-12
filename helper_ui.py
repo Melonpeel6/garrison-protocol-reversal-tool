@@ -241,6 +241,12 @@ class HelperUI:
         self.button(controls, '添加并框选', self.h.add_operator, primary=True, edit=True).pack(side='left', padx=(0, 10))
         self.button(controls, '重新框选', self.h.replace_operator, edit=True).pack(side='left', padx=(0, 10))
         self.button(controls, '移出列表', self.h.remove_operator, danger=True, edit=True).pack(side='left')
+        recovery = tk.Frame(self.targets_page, bg=BG)
+        recovery.pack(fill='x', pady=(0, 12))
+        self.button(recovery, '设为补金币目标', self.h.choose_recovery_target, edit=True).pack(side='left', padx=(0, 8))
+        self.button(recovery, '清除', lambda: self.h.choose_recovery_target(clear=True), edit=True).pack(side='left', padx=(0, 12))
+        self.recovery_label = self.label(recovery, '', 10, GOLD)
+        self.recovery_label.pack(side='left')
         content = tk.Frame(self.targets_page, bg=BG)
         content.pack(fill='both', expand=True)
         preview = self.panel(content)
@@ -479,6 +485,12 @@ class HelperUI:
         if selected and self.table.exists(selected):
             self.table.selection_set(selected)
         names = [t.name for t in self.h.target_library.enabled()]
+        key = self.h.get_purchase_policy().recovery_target_key
+        recovery = next((t for t in self.h.target_library.targets if t.key == key), None)
+        text = f'补金币目标：{recovery.name}' if recovery else '补金币目标：未选择'
+        if recovery and not recovery.enabled:
+            text += '（未启用）'
+        self.recovery_label.configure(text=text)
         self.target_summary.configure(text='、'.join(names) if names else '还没有启用目标\n前往“目标干员”页添加姓名模板。')
         self._preview_target()
 

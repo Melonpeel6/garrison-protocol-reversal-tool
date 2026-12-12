@@ -32,6 +32,18 @@ class PurchasePolicyTests(unittest.TestCase):
         self.assertTrue(self.policy.allows(swire))
         self.assertFalse(self.policy.allows(self.other))
 
+    def test_explicit_recovery_target_overrides_builtin_names(self):
+        self.policy.recovery_target_key = self.other.key
+        self.policy.recovery_target_name = self.other.name
+        self.policy.observe(15, .99)
+        self.assertTrue(self.policy.allows(self.other))
+        self.assertFalse(self.policy.allows(self.wuyou))
+        self.assertIn(self.other.name, self.policy.caption)
+        self.policy.recovery_target_key = ''
+        self.policy.recovery_target_name = ''
+        self.assertFalse(self.policy.allows(self.other))
+        self.assertFalse(self.policy.allows(self.wuyou))
+
     def test_below_twenty_locks_until_forty(self):
         for amount, allowed in [(60, True), (19, False), (20, False), (39, False), (40, True), (25, True)]:
             with self.subTest(amount=amount):
