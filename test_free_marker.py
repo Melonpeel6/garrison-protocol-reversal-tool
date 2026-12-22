@@ -85,6 +85,46 @@ class FreeMarkerVisionTests(unittest.TestCase):
 class FreeGuardTests(unittest.TestCase):
     setUp = test_wuyou_helper.HelperTests.setUp
 
+    def test_disabled_guard_skips_matching_on_loop_and_retry(self):
+        self.helper.free_guard_enabled = False
+        before = Image.new('RGB', app.SIZE, 'black')
+        after = Image.new('RGB', app.SIZE, 'white')
+        with patch.object(app, 'find_free') as match, \
+                patch.object(app, 'capture', side_effect=[before, before, after]), \
+                patch.object(self.helper, 'wait', return_value=True), \
+                patch.object(self.helper, 'refresh', return_value=True) as retry:
+            self.assertIs(self.helper.ensure_free(42, before), before)
+            self.assertTrue(self.helper.verify_refresh(42, before, .1))
+        match.assert_not_called()
+        retry.assert_called_once_with(42)
+        self.assertEqual(self.helper.refresh_attempts, 2)
+
+    def test_disabled_guard_single_test_still_checks_change_once(self):
+        self.helper.free_guard_enabled = False
+        before = Image.new('RGB', app.SIZE, 'black')
+        with patch.object(app, 'find_free') as match, patch.object(app, 'capture', return_value=before), \
+                patch.object(self.helper, 'get_game_target', return_value=42), \
+                patch.object(self.helper, 'wait', return_value=True), \
+                patch.object(self.helper, 'refresh', return_value=True) as refresh, \
+                patch.object(self.helper, 'verify_refresh') as verify:
+            self.helper.run_refresh_test()
+        refresh.assert_called_once_with(42)
+        self.assertIs(verify.call_args.args[1], before)
+        self.assertEqual(verify.call_args.kwargs['max_attempts'], 1)
+        match.assert_not_called()
+
+    def test_disabled_guard_respects_stop_and_focus(self):
+        self.helper.free_guard_enabled = False
+        self.helper.running.clear()
+        with patch.object(app, 'capture') as capture:
+            self.assertIsNone(self.helper.ensure_free(42))
+        capture.assert_not_called()
+        self.helper.running.set()
+        self.win.GetForegroundWindow.return_value = 99
+        with self.assertRaisesRegex(RuntimeError, '游戏不在前台'):
+            self.helper.refresh(42)
+        self.win.SendInput.assert_not_called()
+
     def test_live_guard_checks_configured_region_without_authorizing_other_positions(self):
         helper = self.helper
         helper.free_region = (1358, 650, 1522, 720)

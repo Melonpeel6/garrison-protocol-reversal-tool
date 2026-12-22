@@ -149,18 +149,30 @@ class HelperUI:
         self.status_label.configure(textvariable=self.h.status)
         self.status_label.pack(anchor='w', pady=(6, 0))
 
+    def _update_free_guard(self):
+        enabled = self.h.free_guard_enabled
+        self.free_guard.set(enabled)
+        self.mode_label.configure(text='FREE 保护已开启' if enabled else 'FREE 保护已关闭 · 刷新可能消耗金币',
+                                  fg=GREEN if enabled else GOLD)
+
+    def _toggle_free_guard(self):
+        self.h.apply_free_guard(self.free_guard.get())
+        self._update_free_guard()
+
     def _dashboard(self):
         top = tk.Frame(self.dashboard, bg=BG)
         top.pack(fill='x', pady=(6, 18))
         self.phase_title = self.label(top, '准备开始新的循环', 20, bold=True)
         self.phase_title.pack(side='left')
-        self.mode_label = self.label(top, 'FREE 保护已开启', 10, GREEN)
+        self.free_guard = tk.BooleanVar(master=self.root)
+        self.mode_label = self.label(top, '', 10, GREEN)
+        self._update_free_guard()
         self.mode_label.pack(side='right', anchor='s', pady=5)
         track = tk.Frame(self.dashboard, bg=BG)
         track.pack(fill='x', pady=(0, 18))
         self.steps = {}
         for index, (key, title, subtitle) in enumerate([
-                ('refresh', '刷新商店', '确认免费后刷新'), ('search', '检索目标', '匹配已启用的姓名'),
+                ('refresh', '刷新商店', '刷新后核对卡面'), ('search', '检索目标', '匹配已启用的姓名'),
                 ('buy', '买入目标', '逐张处理目标卡片'), ('sell', '选中卖出', '固定位置 / 售出键'),
                 ('collect', '拖拽收取', '金币拖到指定干员')]):
             track.columnconfigure(index, weight=1, uniform='stages')
@@ -295,13 +307,18 @@ class HelperUI:
         right = self.panel(columns)
         right.grid(row=0, column=1, sticky='nsew')
         self.label(left, '识别模板与操作位置', 13, bold=True).pack(anchor='w', padx=18, pady=(16, 12))
+        guard = tk.Checkbutton(left, text='启用 FREE 保护（仅免费时刷新）',
+            variable=self.free_guard, command=self._toggle_free_guard, bg=PANEL, fg=TEXT,
+            activebackground=PANEL, activeforeground=TEXT, selectcolor=DEEP, font=(FONT, 10), highlightthickness=0)
+        guard.pack(anchor='w', padx=16)
+        self.edit_controls.append(guard)
+        self.label(left, '关闭后不检查 FREE，循环刷新、重试和单次测试都可能消耗金币。', 9, GOLD,
+                   wraplength=410, justify='left').pack(anchor='w', padx=18, pady=(3, 6))
         for name, label in [('free', 'FREE 状态（检测用）'), ('coin', '地面金币模板'), ('money', '右下角金币余额区域')]:
             row = tk.Frame(left, bg=PANEL)
             row.pack(fill='x', padx=18, pady=7)
             self.label(row, label, 10).pack(side='left')
             self.button(row, '重新框选', lambda n=name: self.h.calibrate(n), edit=True).pack(side='right')
-        self.label(left, 'FREE 只用于确认免费，D 键触发刷新。位置偏移时才需框选。', 9, MUTED,
-                   wraplength=410, justify='left').pack(anchor='w', padx=18, pady=(3, 5))
         self.button(left, '检测本地截图', self.h.test_screenshot_file, edit=True).pack(anchor='w', padx=18, pady=(8, 5))
         for variable, name in [(self.h.sell_position, 'sell'), (self.h.coin_position, 'coin_target')]:
             row = tk.Frame(left, bg=PANEL)

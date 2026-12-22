@@ -326,6 +326,8 @@ def find_coin(image, template, region=COIN_REGION):
 
 
 class Helper:
+    free_guard_enabled = True
+
     def __init__(self, preview=False):
         self.root = tk.Tk()
         self.preview = preview
@@ -388,6 +390,7 @@ class Helper:
         self._coin_observed = {}
         self.money_region = settings['money_region']
         self.free_region = settings.get('free_region', FREE_REGION)
+        self.free_guard_enabled = settings.get('free_guard_enabled') is not False
         self.input_method = settings.get('input_method', 'sendinput')
         self.input_choice = tk.StringVar(value=('窗口消息（兼容）' if self.input_method == 'message'
                                                else '前台输入（推荐）'))
@@ -446,6 +449,7 @@ class Helper:
         settings.update(getattr(self, 'timing', TimingSettings()).dump())
         settings['balance_ocr_enabled'] = self.get_purchase_policy().enabled
         settings['free_region'] = getattr(self, 'free_region', FREE_REGION)
+        settings['free_guard_enabled'] = self.free_guard_enabled
         settings['emulator'] = asdict(getattr(self, 'emulator', EmulatorSettings()))
         settings['continue_on_coin_uncertainty'] = getattr(self, 'skip_uncertain_coins', False)
         path = BASE / 'helper_settings.json'
@@ -620,6 +624,21 @@ class Helper:
             policy = self.get_purchase_policy()
             self.say(f'资金保护已保存。低于{policy.low_balance}时只买已启用的补金币目标，达到{policy.resume_balance}后恢复其他购买。')
 
+    def apply_free_guard(self, enabled):
+        if not self.can_configure():
+            return
+        previous = self.free_guard_enabled
+        self.free_guard_enabled = enabled
+        try:
+            self.save_settings()
+        except OSError as error:
+            # The settings file can already have been replaced before target saving fails.
+            self.free_guard_enabled = load_settings().get('free_guard_enabled', previous) is not False
+            self.say(f'保存设置失败，请检查 FREE 保护状态。{error}')
+            return
+        self.say('FREE 保护已开启，每次刷新前会确认免费。' if enabled else
+                 'FREE 保护已关闭，自动刷新、重试和单次测试都可能消耗金币。')
+
     def apply_balance_ocr(self):
         if not self.can_configure():
             return
@@ -775,7 +794,7 @@ class Helper:
         self.save_settings()
         self.ui.refresh_targets(selected=selected[0] if selected else None)
         self.say(f'已将 {target.name} 设为补金币目标。启用该目标后才能购买。' if target else
-                 '已清除补金币目标。资金保护触发时会暂停购买，继续检查免费刷新。')
+                 '已清除补金币目标。资金保护触发时会暂停购买，按当前设置刷新。')
 
     def on_target_click(self, event):
         if self.target_table.identify_column(event.x) != '#1':
@@ -955,7 +974,7 @@ class Helper:
                 self.emulator = replace(self.emulator, refresh_point=point)
                 self.save_settings()
                 cancel()
-                self.status.set('模拟器刷新按钮已保存。实际刷新前仍检查 FREE。')
+                self.status.set('模拟器刷新按钮已保存。刷新时按 FREE 保护设置执行。')
                 return
             if name in ('discard', 'inventory_slots'):
                 point = (round(event.x/scale), round(event.y/scale))
@@ -1196,7 +1215,8 @@ class Helper:
         self.busy = True
         self.input_method = 'message' if self.input_choice.get().startswith('窗口消息') else 'sendinput'
         self.running.set()
-        self.status.set('5秒后只尝试一次免费刷新，请切回游戏；F9随时停止。')
+        prompt = '5秒后尝试一次免费刷新' if self.free_guard_enabled else '5秒后刷新一次，可能消耗金币'
+        self.status.set(prompt + '，请切回游戏，F9随时停止。')
         threading.Thread(target=self.run_refresh_test, daemon=True).start()
 
     def run_refresh_test(self):
@@ -1221,8 +1241,12 @@ class Helper:
             self.busy = False
 
     def ensure_free(self, handle, image=None):
-        """Wait briefly for genuine FREE text; permission is never cached for later D presses."""
+        """Keep a pre-refresh frame for change detection even when FREE checking is off."""
+        if not self.running.is_set():
+            return None
         frame = capture(handle) if image is None else image
+        if not self.free_guard_enabled:
+            return frame if self.running.is_set() else None
         scores = []
         for attempt in range(FREE_CHECK_FRAMES):
             if not self.running.is_set():
@@ -1941,7 +1965,7 @@ class Helper:
                         # Refresh the amount from this exact confirmation frame, before clicking.
                         amount = self.read_balance(confirm, force=True)
                         if amount is None or not self.get_purchase_policy().allows(target):
-                            self.say(f'资金保护：本次跳过{target.name}，继续检索乌有或免费刷新。')
+                            self.say(f'资金保护：本次跳过{target.name}，继续检索补金币目标或按设置刷新。')
                             continue
                     self.current_phase = 'buy'
                     if getattr(self, 'minute_calibration', None):
